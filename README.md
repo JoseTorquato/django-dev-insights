@@ -487,7 +487,9 @@ Tools:
 | `compare(before_id, after_id)` | Two measurements: per view, before / after / delta of each metric, the N+1 groups fixed and the ones remaining, and an `overall` (`better`, `worse`, `same`). With `after_id="baseline"`: one measurement against the baseline file. |
 | `heavy_requests(limit, sort_by)` | The heaviest recent requests of the dev server, read from `DEV_INSIGHTS_LOG_FILE` (and its `.1` rotation). |
 
-Options: `--project-root` (default: current directory; the server runs pytest there, and `where` paths are relative to it), `--log-file`, `--data-dir` (default `.dev_insights/measurements`), `--python` (the interpreter that runs pytest), `--timeout` (seconds, default 300), `--pytest-arg` (repeatable).
+Options: `--project-root` (default: current directory; the server runs pytest there, and `where` paths are relative to it), `--log-file`, `--data-dir` (default `.dev_insights/measurements`), `--keep` (measurements kept, default 50; each is two files, the oldest are removed), `--python` (the interpreter that runs pytest), `--timeout` (seconds, default 300; on timeout the whole process tree, pytest-xdist workers included, is killed at once), `--pytest-arg` (repeatable).
+
+Errors (an invalid node id, a test that matches nothing, a test that failed before calling a view, an unknown measurement) come back as MCP tool errors (`isError: true`) with a message meant for the agent, including the end of the pytest output when there is one. `heavy_requests` reads only the last 8 MB of each log file.
 
 Safety:
 - it **only reads** the configured log file and the measurements it wrote. It opens, reads and closes the log on each call and never keeps it open: on Windows, a reader that keeps the file open delays the rotation, and the log grows past `DEV_INSIGHTS_LOG_MAX_BYTES`;

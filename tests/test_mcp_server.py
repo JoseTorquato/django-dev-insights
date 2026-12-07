@@ -97,8 +97,43 @@ def test_measure_without_baseline_reports_new_views(project):
 
 
 def test_measure_a_test_that_measures_nothing(project):
-    with pytest.raises(ToolError, match="measured no request"):
+    with pytest.raises(ToolError, match="passed but measured no request") as exc:
         project.measure("test_shop.py::test_not_guarded")
+    assert "@pytest.mark.dev_insights" in str(exc.value)
+
+
+def test_measure_a_node_id_that_matches_no_test(project):
+    # the file exists, the test does not: pytest exits 4 or 5
+    with pytest.raises(ToolError, match="No test matches this node id") as exc:
+        project.measure("test_shop.py::test_nope")
+    assert "Mark it with" not in str(exc.value)
+    with pytest.raises(ToolError, match="No test matches this node id"):
+        project.measure("test_shop.py::test_books[nope]")
+
+
+def test_measure_a_test_that_fails_before_calling_a_view(project):
+    with open(os.path.join(project.root, "test_broken.py"), "w") as f:
+        f.write(
+            "import pytest\n\n\n@pytest.mark.dev_insights\n"
+            "def test_broken():\n    raise RuntimeError('setup went wrong')\n"
+        )
+    with pytest.raises(ToolError, match="failed before calling a view") as exc:
+        project.measure("test_broken.py::test_broken")
+    assert "setup went wrong" in str(exc.value)  # the output tail comes along
+    assert "Mark it with" not in str(exc.value)
+
+
+def test_measurements_are_pruned(project):
+    project.keep = 2
+    ids = [
+        project.measure("test_shop.py::test_ping_twice")["measurement_id"]
+        for _ in range(3)
+    ]
+    files = sorted(os.listdir(project.data_dir))
+    assert len(files) == 4  # 2 measurements x (meta + report)
+    with pytest.raises(ToolError, match="unknown measurement"):
+        project.compare(ids[0])
+    project.compare(ids[2])
 
 
 def test_measure_timeout(project):
@@ -197,6 +232,18 @@ def test_heavy_requests_reads_the_log_and_its_rotation(tmp_path):
     assert bench.heavy_requests(path_contains="/a/")["requests"][0]["path"] == "/a/"
 
 
+def test_heavy_requests_reads_only_the_end_of_a_big_log(tmp_path, monkeypatch):
+    import dev_insights.mcp_server as server_module
+
+    monkeypatch.setattr(server_module, "LOG_TAIL_BYTES", 300)
+    log = tmp_path / "requests.jsonl"
+    _log(log, [{"path": f"/{i}/", "queries": i, "pad": "x" * 30} for i in range(50)])
+    result = Workbench(tmp_path, log_file="requests.jsonl").heavy_requests(limit=100)
+    paths = [r["path"] for r in result["requests"]]
+    assert "/49/" in paths and "/0/" not in paths  # only the newest lines
+    assert result["requests_read"] < 10
+
+
 def test_heavy_requests_errors(tmp_path):
     with pytest.raises(ToolError, match="No request log configured"):
         Workbench(tmp_path).heavy_requests()
@@ -209,22 +256,56 @@ def test_heavy_requests_errors(tmp_path):
 # ---- MCP wiring ---------------------------------------------------------------------
 
 
-def test_mcp_server_exposes_the_three_tools(tmp_path):
+async def _client_calls(server, calls):
+    """Run tool calls through a real MCP client session (in memory), as an
+    agent sees them: ``[(name, args)] -> [(is_error, text)]``, and the tool
+    names. Works with the SDK 2.x (Client) and 1.x (connected sessions)."""
+    try:  # mcp 2.x
+        from mcp.client.client import Client
+
+        async with Client(server) as client:
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            results = [await client.call_tool(n, a) for n, a in calls]
+    except ImportError:  # mcp 1.x
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        async with create_connected_server_and_client_session(
+            server._mcp_server
+        ) as client:
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            results = [await client.call_tool(n, a) for n, a in calls]
+    out = []
+    for r in results:
+        is_error = getattr(r, "is_error", None)
+        if is_error is None:
+            is_error = r.isError
+        out.append(
+            (bool(is_error), " ".join(getattr(c, "text", "") for c in r.content))
+        )
+    return names, out
+
+
+def test_mcp_server_exposes_the_three_tools_and_flags_errors(tmp_path):
     pytest.importorskip("mcp")
     log = tmp_path / "requests.jsonl"
     _log(log, [{"path": "/b/", "queries": 7, "similar_queries": 6}])
     server = build_server(Workbench(tmp_path, log_file="requests.jsonl"))
-
-    async def go():
-        tools = {t.name for t in await server.list_tools()}
-        heavy = await server.call_tool("heavy_requests", {"limit": 1})
-        error = await server.call_tool("compare", {"before_id": "../etc"})
-        return tools, heavy, error
-
-    tools, heavy, error = asyncio.run(go())
-    assert tools == {"heavy_requests", "measure", "compare"}
-    assert "/b/" in json.dumps(heavy, default=str)
-    assert "invalid measurement id" in json.dumps(error, default=str)
+    names, results = asyncio.run(
+        _client_calls(
+            server,
+            [
+                ("heavy_requests", {"limit": 1}),
+                ("compare", {"before_id": "../etc"}),
+                ("measure", {"nodeid": "-x"}),
+            ],
+        )
+    )
+    assert names == {"heavy_requests", "measure", "compare"}
+    heavy, bad_id, bad_nodeid = results
+    assert heavy[0] is False and "/b/" in heavy[1]
+    # tool errors per the MCP spec: isError true, the message as text
+    assert bad_id[0] is True and "invalid measurement id" in bad_id[1]
+    assert bad_nodeid[0] is True and "not a pytest option" in bad_nodeid[1]
 
 
 def test_heavy_requests_never_keeps_the_log_open(tmp_path):

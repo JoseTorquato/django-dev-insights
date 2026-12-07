@@ -40,6 +40,11 @@ from datetime import datetime, timezone
 
 DEFAULT_TIMEOUT = 300
 DEFAULT_DATA_DIR = os.path.join(".dev_insights", "measurements")
+DEFAULT_KEEP = 50  # measurements kept on disk (two files each)
+# heavy_requests reads at most this much of the end of each log file
+LOG_TAIL_BYTES = 8 * 1024 * 1024
+# pytest exit codes: 4 = usage error (e.g. node id not found), 5 = no tests ran
+_NO_MATCH = (4, 5)
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SORT_KEYS = ("queries", "similar_queries", "total_time_ms", "db_time_ms")
 _EXAMPLE_CHARS = 400
@@ -80,6 +85,7 @@ class Workbench:
         python=None,
         timeout=DEFAULT_TIMEOUT,
         pytest_args=(),
+        keep=DEFAULT_KEEP,
     ):
         self.root = os.path.realpath(project_root)
         self.log_file = (
@@ -91,6 +97,7 @@ class Workbench:
         self.python = python or sys.executable
         self.timeout = int(timeout)
         self.pytest_args = list(pytest_args)
+        self.keep = max(1, int(keep))
 
     # ---- heavy_requests -------------------------------------------------------
 
@@ -116,22 +123,32 @@ class Workbench:
         }
 
     @staticmethod
-    def _read_jsonl(path):
-        """Open, read and close on every call: never keep the log open (no
-        tail). On Windows an open handle stops the middleware from rotating
-        the file, and it would grow without limit."""
+    def _read_jsonl(path, max_bytes=None):
+        """The last ``max_bytes`` of the log, parsed. Open, read and close on
+        every call: never keep the log open (no tail). On Windows an open
+        handle stops the middleware from rotating the file, and it would grow
+        without limit."""
+        if max_bytes is None:
+            max_bytes = LOG_TAIL_BYTES
         if not os.path.exists(path):
             return []
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - max_bytes)
+            f.seek(start)
+            data = f.read()
+        if start:  # skip the partial first line
+            data = data.split(b"\n", 1)[1] if b"\n" in data else b""
         records = []
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    records.append(json.loads(line))
-                except ValueError:
-                    continue  # a line being written right now
+        for line in data.decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                continue  # a line being written right now
         return records
 
     @staticmethod
@@ -195,42 +212,45 @@ class Workbench:
             *self.pytest_args,
         ]
         timeout = min(int(timeout or self.timeout), self.timeout)
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=self.root,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                stdin=subprocess.DEVNULL,
-            )
-        except subprocess.TimeoutExpired:
+        returncode, output = _run(cmd, self.root, timeout)
+        if returncode is None:
             raise ToolError(f"pytest did not finish in {timeout}s: {nodeid}")
-        output = (proc.stdout or "") + (proc.stderr or "")
         tail = "\n".join(output.strip().splitlines()[-30:])
-        if not os.path.exists(report_path):
-            raise ToolError(
-                f"pytest exited with {proc.returncode} and wrote no report. "
-                f"Output:\n{tail}"
-            )
-        with open(report_path, encoding="utf-8") as f:
-            report = json.load(f)
-        if not report.get("tests"):
-            raise ToolError(
-                "The test ran but measured no request. Mark it with "
-                "@pytest.mark.dev_insights (or use the dev_insights fixture) and "
-                f"make it call a view with Django's test client. Output:\n{tail}"
-            )
+        report = None
+        if os.path.exists(report_path):
+            with open(report_path, encoding="utf-8") as f:
+                report = json.load(f)
+        if not (report and report.get("tests")):
+            if os.path.exists(report_path):
+                os.remove(report_path)
+            raise ToolError(_no_measurement_message(nodeid, returncode, tail))
         meta = {
             "id": measurement_id,
             "nodeid": nodeid,
             "created_at": stamp.isoformat(timespec="seconds"),
-            "pytest_exit_code": proc.returncode,
+            "pytest_exit_code": returncode,
             "report": os.path.basename(report_path),
         }
         with open(self._measurement_path(measurement_id), "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
+        self._prune()
         return self._measurement_summary(meta, report, tail)
+
+    def _prune(self):
+        """Keep the last ``keep`` measurements (two files each)."""
+        metas = []
+        for name in os.listdir(self.data_dir):
+            if name.endswith(".json") and not name.endswith(".report.json"):
+                path = os.path.join(self.data_dir, name)
+                metas.append((os.path.getmtime(path), name))
+        metas.sort()
+        for _, name in metas[: max(0, len(metas) - self.keep)]:
+            stem = name[: -len(".json")]
+            for old in (name, f"{stem}.report.json"):
+                try:
+                    os.remove(os.path.join(self.data_dir, old))
+                except OSError:
+                    pass
 
     @staticmethod
     def _requests(report):
@@ -355,24 +375,101 @@ class Workbench:
         }
 
 
+def _no_measurement_message(nodeid, returncode, tail):
+    """Why nothing was measured, so the agent fixes the right thing."""
+    if returncode in _NO_MATCH:
+        return (
+            f"No test matches this node id: {nodeid} (pytest exit code "
+            f"{returncode}). Check the file path and the test name.\n"
+            f"Output:\n{tail}"
+        )
+    if returncode not in (0, None):
+        return (
+            f"The test failed before calling a view (pytest exit code "
+            f"{returncode}), so nothing was measured. Output:\n{tail}"
+        )
+    return (
+        "The test passed but measured no request. Mark it with "
+        "@pytest.mark.dev_insights (or use the dev_insights fixture) and make "
+        f"it call a view with Django's test client. Output:\n{tail}"
+    )
+
+
+def _run(cmd, cwd, timeout):
+    """Run ``cmd``; on timeout kill it and every child (pytest-xdist
+    workers) at once. Returns ``(returncode, output)``, or ``(None, "")``
+    on timeout."""
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **kwargs,
+    )
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        return None, ""
+    return proc.returncode, output or ""
+
+
+def _kill_tree(proc):
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+        else:
+            import signal
+
+            os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
 # ---- MCP wiring ---------------------------------------------------------------
 
 
-def _server_class():
+def _sdk():
+    """The server class and the SDK's ToolError, which the SDK turns into a
+    tool result with ``isError: true`` and the message as text."""
     try:  # mcp 2.x
         from mcp.server.mcpserver import MCPServer
+        from mcp.server.mcpserver.exceptions import ToolError as SDKToolError
 
-        return MCPServer
+        return MCPServer, SDKToolError
     except ImportError:  # mcp 1.x
         from mcp.server.fastmcp import FastMCP
+        from mcp.server.fastmcp.exceptions import ToolError as SDKToolError
 
-        return FastMCP
+        return FastMCP, SDKToolError
 
 
 def build_server(bench):
     """An MCP server with the three tools, bound to ``bench``."""
     try:
-        server_class = _server_class()
+        server_class, sdk_tool_error = _sdk()
     except ImportError as exc:  # pragma: no cover - depends on the install
         raise SystemExit(
             'The MCP server needs the extra: pip install "django-dev-insights[mcp]"'
@@ -393,7 +490,8 @@ def build_server(bench):
         try:
             return fn(*args)
         except ToolError as exc:
-            return {"error": str(exc)}
+            # a tool error, per the MCP spec: isError true, message as text
+            raise sdk_tool_error(str(exc)) from exc
 
     @server.tool()
     def heavy_requests(
@@ -437,6 +535,12 @@ def main(argv=None):
     parser.add_argument("--python", default=None, help="Python that runs pytest")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     parser.add_argument(
+        "--keep",
+        type=int,
+        default=DEFAULT_KEEP,
+        help=f"measurements kept on disk, oldest first out (default {DEFAULT_KEEP})",
+    )
+    parser.add_argument(
         "--pytest-arg",
         action="append",
         default=[],
@@ -451,6 +555,7 @@ def main(argv=None):
         python=args.python,
         timeout=args.timeout,
         pytest_args=args.pytest_arg,
+        keep=args.keep,
     )
     build_server(bench).run("stdio")
 
