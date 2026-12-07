@@ -29,7 +29,10 @@ def _record_render(name, render_time_ms):
 
 
 class TemplateCollector:
-    """Collector that measures template rendering times per request."""
+    """Collector that measures template rendering times per request.
+
+    One instance per request (the middleware creates new collectors for every
+    request); the renders themselves are recorded per thread."""
 
     def __init__(self):
         self.stats = {}

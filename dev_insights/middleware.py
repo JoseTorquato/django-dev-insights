@@ -54,14 +54,16 @@ class DevInsightsMiddleware:
             "template": TemplateCollector,
         }
 
-        self.collectors = []
-        for name in ENABLED_COLLECTORS or []:
-            cls = collectors_map.get(name)
-            if cls:
-                try:
-                    self.collectors.append(cls())
-                except Exception:
-                    pass
+        # classes, not instances: every request gets its own collectors. The
+        # middleware is built once per process and the threaded dev server
+        # (runserver's default) runs requests at the same time, so state kept
+        # on a shared collector (start counts, receivers, stats) would mix
+        # requests.
+        self.collector_classes = [
+            collectors_map[name]
+            for name in ENABLED_COLLECTORS or []
+            if name in collectors_map
+        ]
 
         # Apply monkeypatches when DEBUG
         try:
@@ -86,13 +88,20 @@ class DevInsightsMiddleware:
 
         request_start_time = time.time()
 
-        for collector in self.collectors:
+        collectors = []
+        for cls in self.collector_classes:
+            try:
+                collectors.append(cls())
+            except Exception:
+                pass
+        for collector in collectors:
             collector.start_collect()
 
-        response = self.get_response(request)
-
-        for collector in self.collectors:
-            collector.finish_collect()
+        try:
+            response = self.get_response(request)
+        finally:
+            for collector in collectors:
+                collector.finish_collect()
 
         total_request_time = (time.time() - request_start_time) * 1000
 
@@ -101,7 +110,7 @@ class DevInsightsMiddleware:
             "path": request.path,
             "total_time_ms": round(total_request_time, 2),
         }
-        for collector in self.collectors:
+        for collector in collectors:
             collector_name = collector.__class__.__name__.replace(
                 "Collector", ""
             ).lower()

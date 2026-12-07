@@ -117,7 +117,7 @@ def _middleware():
     from dev_insights.middleware import DevInsightsMiddleware
 
     mw = DevInsightsMiddleware(lambda request: _Resp())
-    mw.collectors = [_Fake("DBCollector", DB)]
+    mw.collector_classes = [(lambda c=c: c) for c in [_Fake("DBCollector", DB)]]
     return mw
 
 

@@ -389,9 +389,10 @@ def _excess(measurement, session):
 
 
 def _format_origin(origin):
-    if not origin:
-        return ""
-    return f"{origin['file']}:{origin['line']} in {origin['func']}"
+    # the same text as the console output: paths with "/" on Windows too
+    from .trace import format_origin
+
+    return format_origin(origin)
 
 
 class Session:
