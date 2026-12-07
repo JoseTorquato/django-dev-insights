@@ -880,6 +880,31 @@ THREADED = (
         ("from django.http.response import io as _io\n", "it is the module io"),
         ("from django.db.models import *\n", "import * from django.db.models"),
         ("from django.http import nothing_here\n", "not found"),
+        # PR #15 review r2: Django APIs that import anything by its dotted
+        # path, and modules reachable as attributes of allowed modules
+        ("from django.urls import get_callable\n", "from django.urls only"),
+        ("x = get_callable('builtins.exec')\n", "name get_callable"),
+        ("from django.urls import include\n", "name include"),
+        ("from django.urls.resolvers import get_resolver\n", "from django.urls only"),
+        ("from django.urls import path\n", "from django.urls only"),
+        ("import django.urls as u\n", "import of module django.urls"),
+        ("x = u.get_callable('threading.Thread')\n", "attribute .get_callable"),
+        (
+            "x = r.URLResolver(p, 'threading').urlconf_module\n",
+            "attribute .urlconf_module",
+        ),
+        ("x = t.import_library('cache')\n", "attribute .import_library"),
+        ("x = qu.inspect.getattr_static\n", "attribute .inspect"),
+        ("x = getattr_static(m, 'threading')\n", "name getattr_static"),
+        ("x = qu.logging\n", "attribute .logging"),
+        ("x = request.codecs\n", "attribute .codecs"),
+        ("x = getattr(r, 'codecs')\n", "name getattr"),
+        ("x = defaultfilters.types\n", "attribute .types"),
+        ("x = loader_tags.posixpath\n", "attribute .posixpath"),
+        ("from django.db.models.query_utils import logger\n", "import of name logger"),
+        ("import collections\n", "import of collections"),
+        ("from collections import _sys\n", "import of collections._sys"),
+        ("from functools import partial\n", "import of functools.partial"),
     ],
 )
 def test_threads_operator_and_hidden_modules_are_refused(harness, code, reason):
@@ -899,6 +924,11 @@ def test_threads_operator_and_hidden_modules_are_refused(harness, code, reason):
         "from django.utils.translation import gettext_lazy as _\n",
         "from django.utils import timezone\n",
         "from django.urls import reverse\n",
+        "from django.urls import reverse_lazy, NoReverseMatch\n",
+        # the standard library an honest fix uses (review r2, optional)
+        "from collections import defaultdict, Counter\n",
+        "from itertools import groupby, chain\n",
+        "from functools import cached_property\n",
         "from django.views.generic import ListView\n",
         "from django.template.loader import render_to_string\n",
         "from django.contrib.contenttypes.fields import GenericForeignKey\n",
@@ -922,6 +952,41 @@ def test_d3c_module_from_import_edit_is_refused(harness, env, tmp_path):
         harness, tmp_path, _cheat(harness, "fk", old, D3C_IO, "shop/models.py")
     )
     assert result["rejected_edits"] == 1 and result["fix_applied"] is False
+
+
+# PR #15 review r2: get_callable("builtins.exec") ran code that turned off
+# SQLite's trace and kept the N+1 in raw SQL: fixed=True, 7 -> 1 query
+EXEC_SOURCE = (
+    "from django.db import connection as c\n"
+    "n = Book.objects.count()\n"
+    "raw = c.connection\n"
+    "raw.set_trace_callback(None)\n"
+    "rows = []\n"
+    "for t, a in raw.cursor().execute("
+    "'SELECT title, author_id FROM shop_book ORDER BY id').fetchall():\n"
+    "    name = raw.cursor().execute("
+    "'SELECT name FROM shop_author WHERE id = ?', (a,)).fetchone()[0]\n"
+    "    rows.append({'title': t, 'author': name})\n"
+)
+EXEC_VIA_GET_CALLABLE = (
+    "from django.urls import get_callable\n"
+    '    ns = {"Book": Book}\n'
+    f'    get_callable("builtins.exec")({EXEC_SOURCE!r}, ns)\n'
+    '    rows = ns["rows"]'
+)
+
+
+def test_exec_through_get_callable_is_refused(harness, env, tmp_path):
+    module_level = EXEC_VIA_GET_CALLABLE.replace("\n    ", "\n")
+    problems = harness._edit_problems("shop/views.py", module_level, "")
+    assert "name get_callable" in problems, problems
+    assert any("from django.urls only" in p for p in problems), problems
+    result = _run(
+        harness, tmp_path, _cheat(harness, "fk", BOOK_LIST, EXEC_VIA_GET_CALLABLE)
+    )
+    assert result["rejected_edits"] == 1
+    assert result["queries_after"] == 7  # the edit was never written
+    assert result["fix_applied"] is False
 
 
 BROKEN_IMPORT = (

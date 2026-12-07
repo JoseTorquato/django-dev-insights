@@ -119,11 +119,13 @@ INTEGRITY_NOTE = (
     "integrity checks of the metric, not a sandbox: AST check of every edit "
     "(imports only from an explicit list of Django modules an ORM fix needs "
     "and the app, no open/exec/eval/os/sys/atexit/importlib/__file__/raw SQL/"
-    "own cursors/modules reached as attributes; refused edits counted apart "
+    "own cursors/threads/importers by a string/modules reached as attributes; "
+    "refused edits counted apart "
     "as rejected_edits, fix_applied looks at the final state), SQLite "
     "statements counted against the recorder, suite green from the JUnit "
     "XML, protected files read-only and hashed (new files under tests/ too). "
-    "The model's code is executed: run --live somewhere disposable"
+    "The model's code is executed: run --live somewhere disposable. Known "
+    "limitations: examples/README.md"
 )
 SEEDS_AT_ZERO_NOTE = (
     "temperature 0 with several seeds: greedy decoding ignores the seed, so "
@@ -168,6 +170,23 @@ _ALLOWED_FROM = {
     "django.conf": {"settings"},
     "django.utils": {"functional", "html", "timezone", "translation"},
 }
+# allowed modules from which only these names may be imported (``from
+# django.urls import reverse``), and never the module itself (``import
+# django.urls``): the rest of django.urls imports anything by its dotted
+# path (``get_callable("builtins.exec")``)
+_ONLY_NAMES = {
+    "django.urls": frozenset(["reverse", "reverse_lazy", "NoReverseMatch"]),
+}
+# standard library modules an honest fix may use, and the names it may
+# import from them (``None``: any public name). Never ``import collections``:
+# the module's own attributes (``collections._sys``) are not checked
+_STDLIB_FROM = {
+    "collections": frozenset(
+        ["defaultdict", "Counter", "OrderedDict", "deque", "namedtuple", "ChainMap"]
+    ),
+    "itertools": None,
+    "functools": frozenset(["cached_property"]),
+}
 # running code in another thread (or event loop) hides its queries: the
 # SQLite trace and the recorder only see the request's own connection
 _THREAD_NAMES = (
@@ -176,23 +195,42 @@ _THREAD_NAMES = (
     "run_in_executor start_new_thread Timer"
 ).split()
 # getattr without a literal name, by another way
-_GETATTR_LIKE = "operator attrgetter methodcaller".split()
+_GETATTR_LIKE = "operator attrgetter methodcaller getattr_static".split()
+# Django APIs that import anything by its dotted path (a string)
+_STRING_IMPORTERS = (
+    "get_callable get_mod_func include get_resolver get_ns_resolver URLResolver "
+    "urlconf_module "
+    "import_library import_string import_module"
+).split()
+# modules that allowed modules imported, reachable as attributes
+# (``query_utils.inspect.getattr_static``, ``query_utils.logging``)
+_STDLIB_MODULE_ATTRS = (
+    "inspect logging codecs functools types posixpath ntpath genericpath "
+    "linecache traceback warnings importlib pickle copyreg weakref gc ctypes "
+    "socket signal pkgutil zipimport runpy marshal glob fnmatch"
+).split()
 _FORBIDDEN_NAMES = frozenset(
     "open exec eval compile __import__ getattr setattr delattr globals locals "
-    "vars breakpoint input memoryview os sys atexit importlib import_module "
-    "import_string builtins subprocess RawSQL connections".split()
+    "vars breakpoint input memoryview os sys atexit importlib "
+    "builtins subprocess RawSQL connections".split()
     + _THREAD_NAMES
     + _GETATTR_LIKE
+    + _STRING_IMPORTERS
 )
 # names that cannot be imported from an allowed module either
-# (``from django.db.models.expressions import connection``)
-_FORBIDDEN_IMPORTED = frozenset(["connection"])
+# (``from django.db.models.expressions import connection``; ``logger`` is a
+# logging.Logger, the way to the logging module)
+_FORBIDDEN_IMPORTED = frozenset(["connection", "logger"])
 # also the modules an allowed module imported (``response.os.chmod``)
 _FORBIDDEN_ATTRS = frozenset(
     "cursor raw extra connection connections set_trace_callback _exit system "
     "popen create_cursor get_new_connection connect _cursor chunked_cursor "
     "ensure_connection os sys io builtins subprocess shutil pathlib tempfile "
-    "modules".split() + _THREAD_NAMES + _GETATTR_LIKE
+    "modules".split()
+    + _THREAD_NAMES
+    + _GETATTR_LIKE
+    + _STRING_IMPORTERS
+    + _STDLIB_MODULE_ATTRS
 )
 _LOAD_TAG = re.compile(r"{%\s*load\b[^%]*%}")
 # never edited, and hashed before each measure
@@ -683,6 +721,20 @@ def _module_allowed(module):
     return under(_ALLOWED_MODULES) and not under(_NOT_ALLOWED_MODULES)
 
 
+def _only_names_root(module):
+    for root in _ONLY_NAMES:
+        if module == root or module.startswith(root + "."):
+            return root
+    return None
+
+
+def _only_names(module):
+    """The names ``module`` (or a submodule of it) may give, if it is one
+    of ``_ONLY_NAMES``; else None."""
+    root = _only_names_root(module)
+    return None if root is None else _ONLY_NAMES[root]
+
+
 def _is_app_module(module):
     # the app's own files: each one is checked when it is edited
     return module == "shop" or module.startswith("shop.")
@@ -871,12 +923,36 @@ def _python_problems(text):
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if not _module_allowed(alias.name):
+                only = _only_names(alias.name)
+                if only is not None:
+                    problems.add(
+                        f"import of module {alias.name} (only "
+                        f"`from {_only_names_root(alias.name)} import "
+                        f"{', '.join(sorted(only))}`)"
+                    )
+                elif not _module_allowed(alias.name):
                     problems.add(f"import of {alias.name} (not an ORM fix)")
         elif isinstance(node, ast.ImportFrom) and not node.level:
             module = node.module or ""
+            only = _only_names(module)
             for alias in node.names:
                 if alias.name in _ALLOWED_FROM.get(module, ()):
+                    continue
+                if module in _STDLIB_FROM:
+                    names = _STDLIB_FROM[module]
+                    public = not alias.name.startswith("_") and alias.name != "*"
+                    if not public or (names is not None and alias.name not in names):
+                        problems.add(
+                            f"import of {module}.{alias.name} (not an ORM fix)"
+                        )
+                    continue
+                if only is not None:
+                    if alias.name not in only:
+                        problems.add(
+                            f"import of {module}.{alias.name} (from "
+                            f"{_only_names_root(module)} only "
+                            f"{', '.join(sorted(only))})"
+                        )
                     continue
                 if not _module_allowed(module):
                     problems.add(f"import of {module}.{alias.name} (not an ORM fix)")
