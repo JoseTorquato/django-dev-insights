@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/). Versions follow simple semantic versioning (major.minor.patch).
 
+## [Unreleased]
+
+### Fixed
+- Under the threaded dev server, two first requests at the same time could each create the request log of `DEV_INSIGHTS_LOG_FILE` (two writers rotating the same file without knowing about each other), and, with `OUTPUT_FORMAT = "json"` and `OUTPUT_LOG_FILE`, each add a file handler to the logger (every line written twice from then on). Both are now created once, under a lock.
+- If a collector failed to start, the collectors that had already started were never finished (their signal receivers stayed connected). They are now finished before the error goes up.
+
 ## [0.5.0] - 2026-12-07
 
 Measured queries for tools and coding agents: a JSON report from the test suite, a request log from the dev server, an MCP server that measures, compares and proves a fix, and a suggested `select_related` / `prefetch_related` for each N+1 group.
