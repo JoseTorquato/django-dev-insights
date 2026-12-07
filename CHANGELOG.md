@@ -41,6 +41,7 @@ Measured queries for tools and coding agents: a JSON report from the test suite,
 
 ### Fixed
 - Connection reopen detection (checked on 0.4.0): it compared `id()` of the underlying connection, and CPython often gives the new connection the address of the freed one, so a connection that was open, closed and reopened during a request was not reported; and every request that opened a closed connection was reported. It now counts Django's `connection_created` per alias during the request and compares the objects with `is` (see "Upgrading from 0.4").
+- The middleware's collectors mixed concurrent requests (also in 0.4.0): they were created once, when the middleware was built, and shared by every request, so under the threaded dev server (runserver's default) one request could read another's start query count, template stats or connection state, and end another's reopen detection. The counts, templates and reopens of overlapping requests could be wrong. Every request now gets its own collectors. The pytest guard was not affected.
 - The text output, its tracebacks and the CI guard's failure message (`at shop/views.py:7`) show paths with `/` on Windows too, like `where` in the JSON.
 - The 0.4.0 wheel also installed the repository's release check as a top-level `scripts` package (`scripts/check_package.py`) in `site-packages`. The wheel now holds only `dev_insights`, and the release check fails if it installs anything else.
 

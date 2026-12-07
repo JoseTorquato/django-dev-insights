@@ -24,6 +24,9 @@ class ConnectionCollector:
     not a reopen. The underlying objects are compared with ``is``, never by
     ``id()``: CPython reuses the address of a freed connection, so the new
     one can have the same id as the old one.
+
+    One instance per request (the middleware creates new collectors for every
+    request): its state is that request's only.
     """
 
     def __init__(self):
@@ -32,8 +35,10 @@ class ConnectionCollector:
         self._created = {}
 
     def _on_connection_created(self, sender, connection, **kwargs):
-        # only this thread's wrapper for the alias: other threads (a threaded
-        # dev server) have their own wrappers and their own requests
+        # the signal is global: every concurrent request's receiver sees every
+        # connection opened in the process. Django's wrappers are per thread,
+        # so counting only the wrapper this request started with (its thread's)
+        # leaves out the connections of requests running in other threads.
         alias = getattr(connection, "alias", None)
         start = self._start.get(alias)
         if start is not None and start["wrapper"] is connection:

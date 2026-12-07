@@ -12,6 +12,10 @@ class DBCollector:
     executed* (by ``sql_trace``, when ``ENABLE_TRACEBACKS`` is on). They are no
     longer captured here, at the end of the request, where the stack only
     showed the middleware.
+
+    One instance per request (the middleware creates new collectors for every
+    request): ``connection`` is per thread, and so is the start count kept
+    here.
     """
 
     def __init__(self):

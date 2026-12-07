@@ -176,9 +176,12 @@ def test_middleware_logs_json_to_file(tmp_path):
         "connection_reopens": [],
     }
 
-    mw.collectors = [
-        FakeCollector("db", db_metrics),
-        FakeCollector("connection", conn_metrics),
+    mw.collector_classes = [
+        (lambda c=c: c)
+        for c in [
+            FakeCollector("db", db_metrics),
+            FakeCollector("connection", conn_metrics),
+        ]
     ]
 
     # Build a minimal request object
