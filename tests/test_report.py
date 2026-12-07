@@ -2,6 +2,7 @@
 request log (DEV_INSIGHTS_LOG_FILE)."""
 
 import json
+import sys
 
 from django.test import override_settings
 
@@ -189,7 +190,10 @@ def test_rotation_failure_keeps_every_line(tmp_path, monkeypatch):
 
 
 def test_rotation_with_the_file_open_by_a_reader(tmp_path):
-    """Real handle: on Windows, an open file cannot be renamed (WinError 32)."""
+    """A real reader handle. On Windows the open file cannot be renamed
+    (WinError 32): every line must stay in the current file. Elsewhere the
+    rename works and rotation drops the oldest lines, as designed (one
+    backup); what is kept is still contiguous up to the last line."""
     path = tmp_path / "requests.jsonl"
     log = RequestLog(path, max_bytes=100)
     log.write({"i": 0, "pad": "x" * 30})
@@ -197,11 +201,14 @@ def test_rotation_with_the_file_open_by_a_reader(tmp_path):
         for i in range(1, 40):
             log.write({"i": i, "pad": "x" * 30})
         assert reader.readline()  # the reader keeps working
+        if sys.platform == "win32":
+            assert _lines(path) == list(range(40)), "no line may be lost"
     log.write({"i": 40, "pad": "x" * 30})  # reader closed: rotation works again
     rotated = tmp_path / "requests.jsonl.1"
     every = (_lines(rotated) if rotated.exists() else []) + _lines(path)
-    assert every == list(range(41)), "no line may be lost"
-    assert _lines(path)[-1] == 40
+    assert every == list(range(every[0], 41)), "no gap in what is kept"
+    if sys.platform == "win32":
+        assert every == list(range(41))
 
 
 def test_build_report_sorts_the_tests_of_each_view():
