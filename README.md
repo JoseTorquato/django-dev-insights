@@ -454,7 +454,7 @@ DEV_INSIGHTS_LOG_FILE = BASE_DIR / ".dev_insights" / "requests.jsonl"
 DEV_INSIGHTS_LOG_MAX_BYTES = 5 * 1024 * 1024   # default; then rotated to requests.jsonl.1
 ```
 
-Off by default. With it, the middleware (which only runs with `DEBUG = True`) appends one line per request: time, method, path, view, status, total time, queries, similar queries, slow queries, DB time, the similar and slow queries with `where`, and the template count when the template collector is on. When the next line would pass `DEV_INSIGHTS_LOG_MAX_BYTES`, the file becomes `requests.jsonl.1` (replacing the previous one) and a new file starts. Origins in this log need `ENABLE_TRACEBACKS = True`, as in the text output.
+Off by default, and meant for **one process, the dev server** (the write lock is per process: with several workers, e.g. gunicorn, the rotation can race). With it, the middleware (which only runs with `DEBUG = True`) appends one line per request: time, method, path, view, status, total time, queries, similar queries, slow queries, DB time, the similar and slow queries with `where`, and the template count when the template collector is on. When the next line would pass `DEV_INSIGHTS_LOG_MAX_BYTES`, the file becomes `requests.jsonl.1` (replacing the previous one) and a new file starts. If the file cannot be renamed (on Windows, while another program has it open), lines keep going to the current file and the rotation is retried on the next request: no line is lost. Origins in this log need `ENABLE_TRACEBACKS = True`, as in the text output.
 
 ### How it relates to other tools
 

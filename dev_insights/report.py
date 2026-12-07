@@ -134,6 +134,7 @@ def build_report(tests, baseline, baseline_path):
             for key in BASELINE_METRICS:
                 view["max"][key] = max(view["max"][key], request["metrics"][key])
     for name, view in views.items():
+        view["tests"].sort()  # with xdist, the order workers finish in varies
         view["comparison"] = compare(view["max"], baseline.get(name))
     return {
         "version": REPORT_VERSION,
@@ -159,7 +160,12 @@ class RequestLog:
 
     When a line would make the file bigger than ``max_bytes``, the file is
     renamed to ``<path>.1`` (replacing the previous one) and a new file is
-    started: at most about ``2 * max_bytes`` on disk.
+    started: at most about ``2 * max_bytes`` on disk. If the rename fails
+    (on Windows, while another process has the file open), the line goes to
+    the current file and the rotation is tried again on the next write.
+
+    The lock is per process: meant for one writer, the dev server. Several
+    processes (gunicorn workers) can race on the rotation.
     """
 
     def __init__(self, path, max_bytes=DEFAULT_LOG_MAX_BYTES):
@@ -178,7 +184,14 @@ class RequestLog:
             except OSError:
                 size = 0
             if size and size + len(data) > self.max_bytes:
-                os.replace(self.path, self.path + ".1")
+                try:
+                    os.replace(self.path, self.path + ".1")
+                except OSError:
+                    # Windows: another process has the file open (a reader,
+                    # an editor, the MCP server) and the rename fails. Never
+                    # lose the line: append to the current file and try to
+                    # rotate again on the next write.
+                    pass
             with open(self.path, "ab") as f:
                 f.write(data)
 

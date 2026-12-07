@@ -156,3 +156,66 @@ def test_middleware_log_respects_max_bytes(tmp_path, capsys):
             mw(_Req())
     assert (tmp_path / "requests.jsonl.1").exists()
     assert path.stat().st_size <= 600
+
+
+def _lines(path):
+    return [json.loads(line)["i"] for line in path.read_text("utf-8").splitlines()]
+
+
+def test_rotation_failure_keeps_every_line(tmp_path, monkeypatch):
+    import os
+
+    path = tmp_path / "requests.jsonl"
+    log = RequestLog(path, max_bytes=100)
+    real_replace = os.replace
+    failing = {"on": True}
+
+    def replace(src, dst):
+        if failing["on"]:
+            raise PermissionError(32, "The process cannot access the file")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    for i in range(10):
+        log.write({"i": i, "pad": "x" * 30})
+    # the rename failed every time: nothing lost, all in the current file
+    assert _lines(path) == list(range(10))
+    assert not (tmp_path / "requests.jsonl.1").exists()
+    # once the rename works again, the next write rotates
+    failing["on"] = False
+    log.write({"i": 10, "pad": "x" * 30})
+    assert _lines(tmp_path / "requests.jsonl.1") == list(range(10))
+    assert _lines(path) == [10]
+
+
+def test_rotation_with_the_file_open_by_a_reader(tmp_path):
+    """Real handle: on Windows, an open file cannot be renamed (WinError 32)."""
+    path = tmp_path / "requests.jsonl"
+    log = RequestLog(path, max_bytes=100)
+    log.write({"i": 0, "pad": "x" * 30})
+    with open(path, encoding="utf-8") as reader:  # like tail or the MCP server
+        for i in range(1, 40):
+            log.write({"i": i, "pad": "x" * 30})
+        assert reader.readline()  # the reader keeps working
+    log.write({"i": 40, "pad": "x" * 30})  # reader closed: rotation works again
+    rotated = tmp_path / "requests.jsonl.1"
+    every = (_lines(rotated) if rotated.exists() else []) + _lines(path)
+    assert every == list(range(41)), "no line may be lost"
+    assert _lines(path)[-1] == 40
+
+
+def test_build_report_sorts_the_tests_of_each_view():
+    from dev_insights.report import build_report
+
+    def test(nodeid):
+        metrics = {"queries": 1, "similar_queries": 0, "templates": 0}
+        return {
+            "nodeid": nodeid,
+            "outcome": "passed",
+            "requests": [{"view": "GET v", "metrics": metrics}],
+        }
+
+    # with xdist, tests arrive in the order the workers finish
+    report = build_report([test("t.py::b"), test("t.py::a")], {}, "b.json")
+    assert report["views"]["GET v"]["tests"] == ["t.py::a", "t.py::b"]
+    assert [t["nodeid"] for t in report["tests"]] == ["t.py::a", "t.py::b"]
