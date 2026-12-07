@@ -56,7 +56,7 @@ Repository = "https://github.com/josetorquato/django-dev-insights"
 Changelog = "https://github.com/josetorquato/django-dev-insights/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
-exclude = ["tests*", "test_project*", "resources*"]
+exclude = ["tests*", "test_project*", "resources*", "examples*"]
 
 [tool.setuptools.package-data]
 dev_insights = ["*.html"]

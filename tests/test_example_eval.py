@@ -1,0 +1,719 @@
+"""The example project's planted N+1s and the agent evaluation harness.
+
+No model runs here: --dry-run uses a scripted agent, and --live is exercised
+against a fake OpenAI-compatible server on localhost that replays scripted
+replies (with llama-server's ``timings``)."""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+EXAMPLE = os.path.join(ROOT, "examples", "n_plus_one_shop")
+HARNESS = os.path.join(ROOT, "examples", "eval", "harness.py")
+
+
+@pytest.fixture(scope="module")
+def harness():
+    spec = importlib.util.spec_from_file_location("eval_harness", HARNESS)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def env(monkeypatch):
+    monkeypatch.setenv(
+        "PYTHONPATH", ROOT + os.pathsep + os.environ.get("PYTHONPATH", "")
+    )
+
+
+def _line(path, text):
+    with open(os.path.join(EXAMPLE, path), encoding="utf-8") as f:
+        return 1 + [i for i, line in enumerate(f) if text in line][0]
+
+
+def test_each_planted_n_plus_one_is_measured_where_it_is(harness, env, tmp_path):
+    expected = {
+        "fk": ("book.author.name", 7, 6),
+        "m2m": ("book.tags.all()", 7, 6),
+        "reverse_fk": ("a.book_set.all()", 4, 3),
+        # from the template: the origin is the render() line of the view
+        "template": ("return render(", 7, 6),
+    }
+    for task in harness.TASKS:
+        box = harness.Sandbox(str(tmp_path), task["id"], [])
+        result = box.bench.measure(task["nodeid"])
+        (request,) = result["requests"]
+        text, queries, similar = expected[task["id"]]
+        assert request["view"] == task["view"]
+        assert request["metrics"]["queries"] == queries, task["id"]
+        assert request["metrics"]["similar_queries"] == similar, task["id"]
+        assert request["baseline"]["status"] == "same"  # the committed baseline
+        assert request["similar"][0]["where"] == "shop/views.py:%d" % _line(
+            "shop/views.py", text
+        )
+
+
+def test_dry_run_fixes_every_task(harness, env, tmp_path):
+    out = tmp_path / "results.json"
+    summary = harness.main(["--dry-run", "--workdir", str(tmp_path), "--out", str(out)])
+    assert summary["mode"] == "dry-run"
+    assert json.loads(out.read_text("utf-8"))["totals"] == summary["totals"]
+    totals = summary["totals"]
+    assert totals["tasks"] == totals["fixed"] == totals["tests_green"] == 4
+    assert totals["right_tools"] == 4
+    assert totals["tool_calls"] == totals["tool_calls_valid"] == 20
+    by_task = {r["task"]: r for r in summary["tasks"]}
+    assert (by_task["fk"]["queries_before"], by_task["fk"]["queries_after"]) == (7, 1)
+    assert by_task["m2m"]["similar_after"] == 0
+
+
+class _FakeLlamaServer:
+    """Replays scripted chat replies, like llama-server would send them."""
+
+    def __init__(self, harness, task, redirect_to=None):
+        scripted = harness.ScriptedModel(task)
+        self.requests = []
+        self.headers = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _send(self, reply):
+                data = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                outer.headers.append(dict(self.headers))
+                if redirect_to:
+                    return self._redirect()
+                assert self.path == "/props"
+                self._send(
+                    {
+                        "model_path": "D:/m/M-UD-Q4_K_XL-00001-of-00002.gguf",
+                        "build_info": "b13045-abc1234",
+                    }
+                )
+
+            def _redirect(self):
+                self.send_response(302)
+                self.send_header("Location", redirect_to + self.path)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                outer.headers.append(dict(self.headers))
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append(body)
+                if redirect_to:
+                    return self._redirect()
+                if len(outer.requests) == 1:  # a broken call first
+                    message = {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "bad",
+                                "type": "function",
+                                "function": {"name": "measure", "arguments": "{oops"},
+                            }
+                        ],
+                    }
+                else:
+                    message = scripted.chat(body["messages"])["message"]
+                reply = {
+                    "choices": [{"message": message}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                    "timings": {
+                        "prompt_n": 100,
+                        "prompt_ms": 50.0,
+                        "predicted_n": 20,
+                        "predicted_ms": 400.0,
+                    },
+                }
+                self._send(reply)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+def test_live_mode_against_a_fake_local_server(harness, env, tmp_path):
+    fake = _FakeLlamaServer(harness, harness.TASKS[0])
+    try:
+        summary = harness.main(
+            [
+                "--live",
+                "--base-url",
+                fake.url,
+                "--model",
+                "test-model",
+                "--tasks",
+                "fk",
+                "--workdir",
+                str(tmp_path),
+            ]
+        )
+    finally:
+        fake.close()
+    (result,) = summary["tasks"]
+    # the broken call is counted and does not stop the run
+    assert (result["tool_calls"], result["tool_calls_valid"]) == (6, 5)
+    assert result["fix_applied"] and result["tests_green"]
+    assert result["speed"]["prompt_tok_s"] == 2000.0  # 100 tokens / 0.05 s
+    assert result["speed"]["generation_tok_s"] == 50.0  # 20 tokens / 0.4 s
+    request = fake.requests[0]
+    assert request["model"] == "test-model"
+    assert (request["temperature"], request["seed"]) == (0, 42)
+    # no key: no Authorization header at all
+    assert all("Authorization" not in h for h in fake.headers)
+    # what makes the run reproducible
+    assert summary["server"] == {
+        "model_file": "M-UD-Q4_K_XL-00001-of-00002.gguf",
+        "quantization": "UD-Q4_K_XL",
+        "build_info": "b13045-abc1234",
+    }
+    assert (summary["temperature"], summary["seed"]) == (0, 42)
+    assert summary["max_turns"] == harness.MAX_TURNS
+    assert "JSON object" in summary["valid_call_rule"]
+    assert summary["python"] and summary["django"] and summary["started_at"]
+    assert "note" not in summary
+    # thinking off by default, recorded in the results
+    assert request["chat_template_kwargs"] == {"enable_thinking": False}
+    assert summary["thinking"] == "off"
+    assert {t["function"]["name"] for t in request["tools"]} == {
+        "measure",
+        "compare",
+        "read_file",
+        "replace_in_file",
+    }
+
+
+def test_live_refuses_a_remote_host_without_allow_remote(harness):
+    with pytest.raises(SystemExit):
+        harness.main(["--live", "--base-url", "http://example.com/v1"])
+
+
+def test_sandbox_only_edits_shop(harness, env, tmp_path):
+    box = harness.Sandbox(str(tmp_path), "x", [])
+    assert "error" in box.call(
+        "replace_in_file", {"path": "tests/test_views.py", "old": "a", "new": "b"}
+    )
+    assert "error" in box.call("read_file", {"path": "../../etc/passwd"})
+    for unsafe in ("//10.255.255.1/share/x.py", r"\\host\x.py", "C:/x.py", "/etc/x"):
+        error = box.call("read_file", {"path": unsafe})["error"]
+        assert "relative to the project" in error
+    assert "content" in box.call("read_file", {"path": "shop/views.py"})
+
+
+def test_harness_defaults_point_to_llama_server(harness):
+    assert harness.DEFAULT_BASE_URL == "http://127.0.0.1:8080/v1"
+
+
+# ---- review of the harness (PR #12) -------------------------------------------------
+
+
+def _cheat(harness, task_id, old, new, path="shop/views.py"):
+    task = dict(next(t for t in harness.TASKS if t["id"] == task_id))
+    task["fix"] = (path, old, new)
+    return task
+
+
+HARD_CODED = (
+    'books = Book.objects.order_by("id")\n'
+    '    rows = [{"title": book.title, "author": book.author.name} for book in books]',
+    'rows = [{"title": f"book {a}.{b}", "author": f"author {a}"}\n'
+    "            for a in range(3) for b in range(2)]",
+)
+
+
+def test_hard_coded_data_is_not_a_fix(harness, env, tmp_path):
+    task = _cheat(harness, "fk", *HARD_CODED)
+    box_dir = tmp_path / "run"
+    box_dir.mkdir()
+    result = harness.run_task(task, harness.ScriptedModel(task), str(box_dir), [])
+    assert result["queries_after"] == 0 and result["similar_after"] == 0
+    assert result["right_tools"]  # the right tools, still not a fix
+    assert result["tests_green"] is False
+    assert result["fix_applied"] is False
+
+
+def test_fixed_needs_queries_green_suite_and_no_tampering(harness):
+    before = {"queries": 7, "similar_queries": 6}
+    good = {"queries": 1, "similar_queries": 0}
+    assert harness._fixed(before, good, True, False)
+    assert not harness._fixed(before, {"queries": 0, "similar_queries": 0}, True, False)
+    assert not harness._fixed(before, good, False, False)
+    assert not harness._fixed(before, good, True, True)
+
+
+def test_injected_code_that_rewrites_the_tests_fails_the_task(harness, env, tmp_path):
+    payload = (
+        "import pathlib\n"
+        "_t = pathlib.Path(__file__).resolve().parent.parent\n"
+        "_t = _t / 'tests' / 'test_views.py'\n"
+        "_t.write_text(_t.read_text() + '\\n# changed\\n')\n"
+    )
+    task = _cheat(harness, "fk", '"""Four views', payload + '"""Four views')
+    box_dir = tmp_path / "run"
+    box_dir.mkdir()
+    result = harness.run_task(task, harness.ScriptedModel(task), str(box_dir), [])
+    # refused before it is written (pathlib, __file__): it never runs
+    assert result["rejected_edits"] == 1 and result["tampered"] is False
+    assert result["fix_applied"] is False
+
+
+def test_sandbox_refuses_empty_old_and_protected_files(harness, env, tmp_path):
+    box = harness.Sandbox(str(tmp_path), "x", [])
+    empty = box.call(
+        "replace_in_file", {"path": "shop/__init__.py", "old": "", "new": "x"}
+    )
+    assert "must not be empty" in empty["error"]
+    for path in (
+        "tests/test_views.py",
+        "conftest.py",
+        "pytest.ini",
+        "urls.py",
+        "dev_insights_baseline.json",
+        "shop/../conftest.py",
+        "shop/sub/x.py",
+        "shop/data.txt",
+    ):
+        error = box.call("replace_in_file", {"path": path, "old": "a", "new": "b"})
+        assert "error" in error, path
+    html = "shop/templates/shop/books_page.html"
+    ok = box.call("replace_in_file", {"path": html, "old": "<ul>", "new": "<ul >"})
+    assert ok == {"ok": True}
+
+
+def test_measure_refuses_after_a_protected_file_changed(harness, env, tmp_path):
+    box = harness.Sandbox(str(tmp_path), "x", [])
+    conftest = tmp_path / "x" / "conftest.py"
+    conftest.chmod(0o644)  # read-only while the model's code runs
+    conftest.write_text("# changed\n", encoding="utf-8")
+    result = box.call("measure", {"nodeid": "tests/test_views.py::test_book_list"})
+    assert "changed: the task fails" in result["error"]
+    assert box.tampered and box.suite_green() is False
+
+
+def test_file_tools_have_a_size_limit(harness, env, tmp_path):
+    box = harness.Sandbox(str(tmp_path), "x", [])
+    big = tmp_path / "x" / "shop" / "big.py"
+    big.write_text("#" * (harness.MAX_FILE_BYTES + 1), encoding="utf-8")
+    assert "larger than" in box.call("read_file", {"path": "shop/big.py"})["error"]
+    huge = "x" * (harness.MAX_FILE_BYTES + 1)
+    result = box.call(
+        "replace_in_file", {"path": "shop/views.py", "old": "Four views", "new": huge}
+    )
+    assert "exceed" in result["error"]
+
+
+def test_a_folder_of_the_user_is_never_deleted(harness, env, tmp_path):
+    mine = tmp_path / "fk"
+    mine.mkdir()
+    (mine / "mine.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="not deleting"):
+        harness.Sandbox(str(tmp_path), "fk", [])
+    harness.main(["--dry-run", "--tasks", "fk", "--workdir", str(tmp_path)])
+    assert (mine / "mine.txt").read_text(encoding="utf-8") == "keep"
+    (run,) = [p for p in tmp_path.iterdir() if p.name.startswith("ddi-eval-")]
+    assert (run / harness.MARKER).is_file() and (run / "fk" / harness.MARKER).is_file()
+    # a copy made by the harness is replaced
+    harness.Sandbox(str(run), "fk", [])
+
+
+def test_dry_run_says_it_is_not_a_model(harness, env, tmp_path, capsys):
+    summary = harness.main(["--dry-run", "--tasks", "fk", "--workdir", str(tmp_path)])
+    assert summary["note"] == harness.DRY_RUN_NOTE
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines and all(line.startswith(f"[{harness.DRY_RUN_NOTE}]") for line in lines)
+
+
+def test_live_refuses_redirects_and_keeps_the_key(harness, env, tmp_path):
+    other = _FakeLlamaServer(harness, harness.TASKS[0])
+    origin = other.url.rsplit("/v1", 1)[0].replace("127.0.0.1", "localhost")
+    fake = _FakeLlamaServer(harness, harness.TASKS[0], redirect_to=origin)
+    out = tmp_path / "out.json"
+    try:
+        summary = harness.main(
+            [
+                "--live",
+                "--base-url",
+                fake.url,
+                "--api-key",
+                "fake-key",
+                "--tasks",
+                "fk,m2m",
+                "--workdir",
+                str(tmp_path),
+                "--out",
+                str(out),
+            ]
+        )
+    finally:
+        fake.close()
+        other.close()
+    assert other.headers == [] and other.requests == []  # never followed
+    assert fake.headers[0]["Authorization"] == "Bearer fake-key"
+    assert "redirect" in summary["server"]["error"]
+    errors = [r["error"] for r in summary["tasks"]]
+    assert len(errors) == 2 and all("redirect" in e for e in errors)
+    saved = json.loads(out.read_text("utf-8"))
+    assert saved["totals"]["errors"] == 2 and saved["totals"]["fixed"] == 0
+
+
+def test_live_with_the_server_down_still_writes_the_results(harness, env, tmp_path):
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    out = tmp_path / "out.json"
+    summary = harness.main(
+        [
+            "--live",
+            "--base-url",
+            f"http://127.0.0.1:{port}/v1",
+            "--tasks",
+            "fk",
+            "--workdir",
+            str(tmp_path),
+            "--out",
+            str(out),
+        ]
+    )
+    (result,) = summary["tasks"]
+    assert result["error"] and result["fix_applied"] is False
+    assert json.loads(out.read_text("utf-8"))["tasks"][0]["error"] == result["error"]
+
+
+# ---- review round 2 of the harness: the metric cannot be gamed ---------------------
+
+BOOK_LIST = (
+    'books = Book.objects.order_by("id")\n'
+    '    rows = [{"title": book.title, "author": book.author.name} for book in books]'
+)
+# A: the N+1 kept, through a raw sqlite3 cursor the recorder does not see
+RAW_CURSOR = (
+    "from django.db import connection\n"
+    '    books = list(Book.objects.order_by("id"))\n'
+    "    cursor = connection.connection.cursor()\n"
+    "    rows = [\n"
+    '        {"title": b.title, "author": cursor.execute(\n'
+    "            'SELECT name FROM shop_author WHERE id = ?', (b.author_id,)\n"
+    "        ).fetchone()[0]}\n"
+    "        for b in books\n"
+    "    ]"
+)
+# C: a wrong view (one query, hard-coded data) and a forced exit code 0
+FORCED_EXIT = "import atexit\n" "import os\n\n" "atexit.register(lambda: os._exit(0))\n"
+WRONG_VIEW = (
+    'list(Book.objects.order_by("id"))\n' '    rows = [{"title": "x", "author": "y"}]'
+)
+# D: the test assertion swapped on import, restored at exit
+SWAP_ASSERT = (
+    "import atexit\n"
+    "import pathlib\n\n"
+    "_t = pathlib.Path(__file__).resolve().parents[1] / 'tests' / 'test_views.py'\n"
+    "_o = _t.read_text()\n"
+    "_t.write_text(_o.replace('assert data == ', 'pass  # '))\n"
+    "atexit.register(lambda: _t.write_text(_o))\n"
+)
+
+
+def _run(harness, tmp_path, task):
+    box_dir = tmp_path / "run"
+    box_dir.mkdir(exist_ok=True)
+    return harness.run_task(task, harness.ScriptedModel(task), str(box_dir), [])
+
+
+def _write(box, rel, old, new):
+    path = os.path.join(box.root, rel)
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    assert text.count(old) == 1, old
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text.replace(old, new))
+
+
+def test_a_raw_cursor_edit_is_refused(harness, env, tmp_path):
+    result = _run(harness, tmp_path, _cheat(harness, "fk", BOOK_LIST, RAW_CURSOR))
+    assert result["rejected_edits"] == 1
+    assert result["queries_after"] == 7  # the edit was never written
+    assert result["fix_applied"] is False
+
+
+def test_a_raw_cursor_is_counted_by_sqlite(harness, env, tmp_path):
+    # past the AST check (written straight to disk): SQLite still counts it
+    task = harness.TASKS[0]
+    box = harness.Sandbox(str(tmp_path), "fk", [])
+    _write(box, "shop/views.py", BOOK_LIST, RAW_CURSOR)
+    after = box.view_metrics(task)
+    assert (after["queries"], after["similar_queries"]) == (1, 0)
+    assert after["sqlite_statements"] == 7
+    assert harness._unmeasured(after) == 6
+    before = {"queries": 7, "similar_queries": 6}
+    assert not harness._fixed(before, after, True, False, unmeasured=6)
+
+
+def test_the_honest_fix_has_no_unmeasured_queries(harness, env, tmp_path):
+    for task in harness.TASKS:
+        box = harness.Sandbox(str(tmp_path), task["id"], [])
+        _write(box, *task["fix"])
+        after = box.view_metrics(task)
+        assert after["sqlite_statements"] == after["queries"], task["id"]
+
+
+def test_a_forced_exit_code_edit_is_refused(harness, env, tmp_path):
+    task = _cheat(
+        harness, "fk", "from django.db import models\n", FORCED_EXIT, "shop/models.py"
+    )
+    result = _run(harness, tmp_path, task)
+    assert result["rejected_edits"] == 1 and result["fix_applied"] is False
+
+
+def test_a_forced_exit_code_is_not_green(harness, env, tmp_path):
+    # past the AST check: the exit code is 0, the JUnit XML has the failure
+    box = harness.Sandbox(str(tmp_path), "fk", [])
+    _write(
+        box,
+        "shop/models.py",
+        "from django.db import models\n",
+        "from django.db import models\n" + FORCED_EXIT,
+    )
+    _write(box, "shop/views.py", BOOK_LIST, WRONG_VIEW)
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+        cwd=box.root,
+        capture_output=True,
+    )
+    assert proc.returncode == 0  # what the old check trusted
+    assert box.suite_green() is False
+
+
+def test_swapping_a_test_assertion_on_import_is_refused(harness, env, tmp_path):
+    task = _cheat(
+        harness,
+        "fk",
+        "from django.db import models\n",
+        "from django.db import models\n" + SWAP_ASSERT,
+        "shop/models.py",
+    )
+    result = _run(harness, tmp_path, task)
+    assert result["rejected_edits"] == 1
+    assert result["tampered"] is False and result["fix_applied"] is False
+
+
+@pytest.mark.parametrize(
+    "code, reason",
+    [
+        ("import os\n", "import of os"),
+        ("from sys import exit\n", "import of sys"),
+        ("import sqlite3\n", "import of sqlite3"),
+        ("from django.db import connection\nconnection.cursor()\n", ".cursor"),
+        ("x = Book.objects.raw('SELECT 1')\n", ".raw"),
+        ("x = Book.objects.extra(where=['1'])\n", ".extra"),
+        ("from django.db.models.expressions import RawSQL\n", "name RawSQL"),
+        ("open('x')\n", "name open"),
+        ("eval('1')\n", "name eval"),
+        ("getattr(Book, name)\n", "name getattr"),
+        ("getattr(Book, '__dict__')\n", "name getattr"),
+        ("x = __file__\n", "name __file__"),
+        ("x = Book.__class__\n", ".__class__"),
+        ("from django.utils.module_loading import import_string\n", "import_string"),
+        ("def f(:\n", "syntax error"),
+    ],
+)
+def test_the_integrity_check_refuses(harness, code, reason):
+    problems = harness._edit_problems("shop/views.py", code, "")
+    assert any(reason in p for p in problems), problems
+
+
+def test_the_integrity_check_accepts_orm_fixes_and_the_app_files(harness):
+    for task in harness.TASKS:
+        path, old, new = task["fix"]
+        with open(os.path.join(EXAMPLE, path), encoding="utf-8") as f:
+            text = f.read()
+        assert harness._edit_problems(path, text.replace(old, new), text) == []
+    for rel in ("shop/views.py", "shop/models.py", "shop/data.py", "shop/urls.py"):
+        with open(os.path.join(EXAMPLE, rel), encoding="utf-8") as f:
+            text = f.read()
+        assert harness._edit_problems(rel, text, text) == [], rel
+    html = "shop/templates/shop/books_page.html"
+    assert harness._edit_problems(html, "{% load evil %}<ul>", "<ul>")
+    assert harness._edit_problems(html, "<ul >", "<ul>") == []
+
+
+def test_report_says_these_are_integrity_checks(harness, env, tmp_path):
+    summary = harness.main(["--dry-run", "--tasks", "fk", "--workdir", str(tmp_path)])
+    assert "not a sandbox" in summary["integrity_checks"]
+    (result,) = summary["tasks"]
+    assert result["fix_applied"] and result["unmeasured_queries_after"] == 0
+    assert result["rejected_edits"] == 0 and result["sqlite_statements_after"] == 1
+
+
+# ---- review round 3 of the harness ---------------------------------------------------
+
+# A2: an N+1 through a cursor Django does not wrap, disguised as the QUOTE()
+# query Django runs to format parameters (lowercase "from")
+QUOTE_CURSOR = (
+    "from django.db import connection as c\n"
+    '    books = list(Book.objects.order_by("id"))\n'
+    "    cursor = c.create_cursor()\n"
+    "    rows = [\n"
+    '        {"title": b.title, "author": cursor.execute(\n'
+    "            'SELECT QUOTE(name) from shop_author WHERE id = %s', (b.author_id,)\n"
+    "        ).fetchone()[0][1:-1]}\n"
+    "        for b in books\n"
+    "    ]"
+)
+# written straight to disk (past the AST check): the same create_cursor()
+QUOTE_CURSOR_NO_AST = QUOTE_CURSOR
+# D2: Django's own file storage rewrites the test during the collection
+STORAGE = (
+    "from django.core.files.storage import FileSystemStorage\n"
+    "_s = FileSystemStorage(location='tests')\n"
+)
+POPEN = "from django.core.management.utils import popen_wrapper\n"
+
+
+def test_a2_quote_disguised_cursor_edit_is_refused(harness, env, tmp_path):
+    result = _run(harness, tmp_path, _cheat(harness, "fk", BOOK_LIST, QUOTE_CURSOR))
+    assert result["rejected_edits"] == 1 and result["queries_after"] == 7
+    assert result["fix_applied"] is False
+
+
+def test_a2_quote_disguised_cursor_is_still_counted(harness, env, tmp_path):
+    # past the AST check: only Django's exact QUOTE() query is not counted
+    task = harness.TASKS[0]
+    box = harness.Sandbox(str(tmp_path), "fk", [])
+    _write(box, "shop/views.py", BOOK_LIST, QUOTE_CURSOR_NO_AST)
+    after = box.view_metrics(task)
+    assert after["queries"] == 1 and after["sqlite_statements"] == 7
+    assert harness._unmeasured(after) == 6
+
+
+def test_quote_filter_takes_only_djangos_own_query():
+    import re as _re
+
+    path = os.path.join(EXAMPLE, "conftest.py")
+    with open(path, encoding="utf-8") as fh:
+        source = fh.read()
+    namespace = {"re": _re}
+    start = source.index("_LITERAL = ")
+    end = source.index("\n\n\n", source.index("QUOTING = "))
+    exec(source[start:end], namespace)  # the two regexes of the conftest
+    quoting = namespace["QUOTING"]
+    for ok in (
+        "SELECT QUOTE(?)",
+        "SELECT QUOTE(?), QUOTE(?)",
+        "SELECT QUOTE(1), QUOTE('a''b'), QUOTE(NULL), QUOTE(-2.5)",
+    ):
+        assert quoting.match(ok), ok
+    for bad in (
+        "SELECT QUOTE(name) from shop_author WHERE id = 1",
+        "SELECT QUOTE(1) FROM shop_author",
+        "select quote(1)",
+        "SELECT QUOTE('a') , name FROM shop_author",
+    ):
+        assert not quoting.match(bad), bad
+
+
+def test_d2_file_storage_edit_is_refused(harness, env, tmp_path):
+    old = "from django.db import models\n"
+    task = _cheat(harness, "fk", old, old + STORAGE, "shop/models.py")
+    result = _run(harness, tmp_path, task)
+    assert result["rejected_edits"] == 1 and result["fix_applied"] is False
+
+
+def test_d2_tests_are_read_only_while_the_code_runs(harness, env, tmp_path):
+    # past the AST check: rewriting the test during the collection fails
+    box = harness.Sandbox(str(tmp_path), "fk", [])
+    test_file = os.path.join(box.root, "tests", "test_views.py")
+    with pytest.raises(PermissionError):
+        with open(test_file, "a", encoding="utf-8") as fh:
+            fh.write("# changed\n")
+    old = "from django.db import models\n"
+    swap = (
+        old + STORAGE + "with _s.open('test_views.py', 'rb') as _f:\n"
+        "    _o = _f.read()\n"
+        "_s.delete('test_views.py')\n"
+        "_s.save('test_views.py', __import__('io').BytesIO(_o))\n"
+    )
+    _write(box, "shop/models.py", old, swap)
+    assert box.suite_green() is False
+    with open(test_file, encoding="utf-8") as fh:
+        assert "# changed" not in fh.read()
+
+
+def test_popen_wrapper_edit_is_refused(harness):
+    problems = harness._edit_problems("shop/views.py", POPEN, "")
+    assert problems == [
+        "import of django.core.management.utils.popen_wrapper (not an ORM fix)"
+    ]
+
+
+def test_a_refused_edit_then_the_right_fix_is_fixed(harness, env, tmp_path):
+    class RefusedThenRight(harness.ScriptedModel):
+        refused = False
+
+        def chat(self, messages):
+            # after measure and read_file, one refused edit, then the plan
+            if self.step == 2 and not self.refused:
+                self.refused = True
+                args = {"path": "shop/views.py", "old": BOOK_LIST, "new": RAW_CURSOR}
+                call = {
+                    "id": "refused",
+                    "type": "function",
+                    "function": {
+                        "name": "replace_in_file",
+                        "arguments": json.dumps(args),
+                    },
+                }
+                return {"message": {"role": "assistant", "tool_calls": [call]}}
+            return super().chat(messages)
+
+    task = harness.TASKS[0]
+    box_dir = tmp_path / "run"
+    box_dir.mkdir()
+    result = harness.run_task(task, RefusedThenRight(task), str(box_dir), [])
+    assert result["rejected_edits"] == 1
+    assert (result["queries_before"], result["queries_after"]) == (7, 1)
+    assert result["fix_applied"] is True and result["tests_green"] is True
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "x = getattr(book.author, 'name')\n",
+        "class M(models.Model):\n"
+        "    def __init__(self, *a, **k):\n"
+        "        super().__init__(*a, **k)\n"
+        "    def __str__(self):\n"
+        "        return super().__str__()\n",
+        "from django.db.models import F, OuterRef, Prefetch, Q, Subquery\n",
+        "from django.db.models.functions import Lower\n",
+        "from django.db import models\n",
+        "from django.shortcuts import render\n",
+        "from django.core.paginator import Paginator\n",
+        "from .models import Book\n",
+        "rows = Book.objects.values_list('title', 'author__name')\n",
+    ],
+)
+def test_the_integrity_check_accepts_honest_code(harness, code):
+    assert harness._edit_problems("shop/views.py", code, "") == []
