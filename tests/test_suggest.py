@@ -600,3 +600,98 @@ def test_origins_are_sampled_per_signature_and_still_suggest():
     assert sum("origin" in e for e in group) == 50
     s = summarize(rec.entries, 100)["similar_sqls"][0]["suggestion"]
     assert s["code"] == 'Book.objects.select_related("author")'
+
+
+# ---- the query that loaded the rows (review round 4) -------------------------------
+
+
+def test_rows_from_a_union_get_no_suggestion():
+    from django.db import NotSupportedError
+
+    def union():
+        return Book.objects.filter(id__lte=2).union(Book.objects.filter(id__gt=2))
+
+    def run():
+        for book in union():
+            book.author.name
+
+    assert suggestions(run) == [None]
+    # what the old suggestion would do on that queryset
+    with pytest.raises(NotSupportedError):
+        list(union().select_related("author"))
+
+
+def test_rows_from_iterator_get_no_prefetch():
+    def run():
+        for author in Author.objects.order_by("id").iterator():
+            list(author.book_set.all())
+
+    assert suggestions(run) == [None]
+
+
+def test_rows_from_iterator_still_get_select_related():
+    def run(qs=Book.objects):
+        for book in qs.order_by("id").iterator():
+            book.author.name
+
+    (s,) = suggestions(run)
+    assert s["code"] == 'Book.objects.select_related("author")'
+    fixed = Book.objects.select_related("author")
+    assert (count(run), count(lambda: run(fixed))) == (4, 1)
+
+
+def test_rows_from_a_prefetch_get_a_prefetch_with_a_queryset():
+    from django.db.models import Prefetch
+
+    def run(qs=Author.objects.prefetch_related("reviews_written")):
+        return [
+            review.editor.name
+            for author in qs.order_by("id")
+            for review in author.reviews_written.all()
+        ]
+
+    (s,) = suggestions(run)
+    assert s["code"] == (
+        'Author.objects.prefetch_related(Prefetch("reviews_written", '
+        'queryset=Review.objects.select_related("editor")))'
+    )
+    assert (s["method"], s["model"], s["fields"]) == (
+        "prefetch_related",
+        "testapp.Author",
+        ["reviews_written"],
+    )
+    assert s["queryset"] == 'Review.objects.select_related("editor")'
+    fixed = Author.objects.prefetch_related(
+        Prefetch("reviews_written", queryset=Review.objects.select_related("editor"))
+    )
+    assert run(fixed) == run()
+    assert (count(run), count(lambda: run(fixed))) == (5, 2)
+
+
+def test_rows_from_a_many_to_many_prefetch_get_no_suggestion():
+    def run():
+        for tag in Tag.objects.prefetch_related("books").order_by("id"):
+            for book in tag.books.all():
+                book.author.name
+
+    assert suggestions(run) == [None]
+
+
+def test_rows_filtered_by_a_list_of_ids_keep_select_related():
+    def run(qs=Review.objects):
+        ids = list(Author.objects.values_list("id", flat=True))
+        for review in qs.filter(writer_id__in=ids).order_by("id"):
+            review.editor.name
+
+    (s,) = suggestions(run)
+    assert s["code"] == 'Review.objects.select_related("editor")'
+    fixed = Review.objects.select_related("editor")
+    assert (count(run), count(lambda: run(fixed))) == (5, 2)
+
+
+def test_origin_marks_the_queries_run_by_a_prefetch():
+    with QueryRecorder() as rec:
+        list(Author.objects.prefetch_related("book_set"))
+    first, second = rec.entries
+    assert "prefetch" not in first["origin"]
+    assert second["origin"]["prefetch"] is True

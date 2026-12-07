@@ -449,11 +449,13 @@ def _interleaved(outer, inner):
     return outer[0] < inner[0] < outer[-1]
 
 
-def link_suggestions(groups, positions):
+def link_suggestions(groups, positions, entries=None):
     """Fix the suggestions of one request, looking at all its groups.
 
     ``groups``: the similar groups (dicts with ``signature`` and maybe
-    ``suggestion``); ``positions``: signature -> indexes of its queries.
+    ``suggestion``); ``positions``: signature -> indexes of its queries;
+    ``entries``: the queries of the request, in order (to find the query
+    that loaded the rows, see ``_check_loader``).
 
     - a deferred FK (only()/defer() without it): no select_related on it,
       Django would raise "cannot be both deferred and traversed";
@@ -562,6 +564,121 @@ def link_suggestions(groups, positions):
         )
         if best is not None and best["fields"] != s["fields"]:
             short["suggestion"] = dict(best)
+    # the query that loaded the rows: a union, an iterator, a prefetch
+    if entries:
+        skip = {g["signature"] for g in groups}
+        for g in groups:
+            if g.get("suggestion"):
+                _check_loader(g, positions, entries, skip, index, model_of)
+
+
+_SET_OPERATION = re.compile(r"\b(?:UNION|INTERSECT|EXCEPT)\b", re.IGNORECASE)
+_ITERATOR = re.compile(r"\.\s*iterator\s*\(")
+
+
+def _loader(entries, before, table, skip):
+    """Index of the query that loaded the rows of a group: the last SELECT
+    before its first query that reads ``table`` (any table when None), and
+    is not one of the N+1 groups."""
+    for i in range(min(before, len(entries)) - 1, -1, -1):
+        signature = entries[i].get("signature") or ""
+        if signature in skip or not signature.lstrip().upper().startswith("SELECT"):
+            continue
+        if table is None:
+            return i
+        found = _FROM.search(signature)
+        if found and found.group(1) == table:
+            return i
+    return None
+
+
+def _prefetched_by(entries, i, model, index):
+    """``(owner, accessor)`` when query ``i`` is Django prefetching ``model``
+    rows through a reverse ForeignKey / OneToOne
+    (``WHERE model.<fk col> IN (...)``) for rows of ``owner`` that were not
+    prefetched themselves; None for anything else (ManyToMany through table,
+    generic relation, forward FK, nested prefetch)."""
+    signature = entries[i].get("signature") or ""
+    parsed = _parse(signature)
+    where = _WHERE.search(signature)
+    if parsed is None or "IN" not in where.group(0).upper():
+        return None
+    from_table, table, column = parsed
+    if from_table != table or table != model._meta.db_table:
+        return None
+    fields = [
+        f
+        for f in model._meta.concrete_fields
+        if f.is_relation and (f.many_to_one or f.one_to_one) and f.column == column
+    ]
+    if len(fields) != 1 or _hidden(fields[0].remote_field):
+        return None
+    field = fields[0]
+    owner = field.related_model._meta.concrete_model
+    accessor = field.remote_field.get_accessor_name()
+    if not accessor or _target(owner, accessor, index) is not model:
+        return None
+    # the owner rows: loaded by a query of your code, not by a prefetch
+    j = _loader(entries, i, owner._meta.db_table, set())
+    if j is None or (entries[j].get("origin") or {}).get("prefetch"):
+        return None
+    return owner, accessor
+
+
+def _check_loader(group, positions, entries, skip, index, model_of):
+    """The fix goes on the queryset that loaded the rows; check that query.
+
+    - a ``union()`` / ``intersection()`` / ``difference()``: Django refuses
+      ``select_related`` / ``prefetch_related`` on it (NotSupportedError),
+      no fix;
+    - ``.iterator()`` on the line: ``prefetch_related`` is ignored without
+      ``chunk_size`` (Django 4.x) or raises (5.x+), no prefetch fix;
+    - rows loaded by a prefetch (``WHERE <fk col> IN (...)``): the fix goes
+      in a ``Prefetch(..., queryset=...)`` on the owner's queryset; when that
+      cannot be built simply, no fix.
+    """
+    s = group["suggestion"]
+    first = (positions.get(group["signature"]) or [None])[0]
+    if first is None:
+        return
+    model = model_of(s)
+    table = model._meta.db_table if model is not None else None
+    i = _loader(entries, first, table, skip)
+    if i is None:
+        return
+    loader = entries[i]
+    origin = loader.get("origin")
+    if _SET_OPERATION.search(loader.get("signature") or ""):
+        group.pop("suggestion", None)
+        return
+    if s["method"] == "prefetch_related" and _ITERATOR.search(_source_line(origin)):
+        group.pop("suggestion", None)
+        return
+    if model is None:
+        return
+    parsed = _parse(loader.get("signature") or "")
+    by_prefetch = (origin or {}).get("prefetch")
+    in_list = parsed and "IN" in _WHERE.search(loader["signature"]).group(0).upper()
+    if not by_prefetch and not (origin is None and in_list):
+        return
+    found = _prefetched_by(entries, i, model, index) if by_prefetch else None
+    if found is None:
+        group.pop("suggestion", None)
+        return
+    owner, accessor = found
+    inner = s["code"]
+    group["suggestion"] = {
+        "method": "prefetch_related",
+        "model": f"{owner._meta.app_label}.{_label(owner)}",
+        "field": accessor,
+        "fields": [accessor],
+        "relation": s.get("relation"),
+        "queryset": inner,
+        "code": (
+            f"{_label(owner)}.objects.prefetch_related("
+            f'Prefetch("{accessor}", queryset={inner}))'
+        ),
+    }
 
 
 def format_suggestion(suggestion):

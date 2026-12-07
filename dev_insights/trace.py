@@ -89,17 +89,25 @@ def capture_origin():
     ``{"file", "line", "func"}``, or None.
 
     Walks the live frames instead of formatting the whole stack, so it is
-    cheap enough to call when a query is executed.
+    cheap enough to call when a query is executed. ``"prefetch": True`` when
+    the query was run by Django's ``prefetch_related`` (its rows were not
+    loaded by the line itself).
     """
     frame = sys._getframe(1)
+    prefetch = False
     while frame is not None:
         filename = frame.f_code.co_filename
         if _is_origin_candidate(filename):
-            return {
+            origin = {
                 "file": _display_path(filename),
                 "line": frame.f_lineno,
                 "func": frame.f_code.co_name,
             }
+            if prefetch:
+                origin["prefetch"] = True
+            return origin
+        if frame.f_code.co_name == "prefetch_one_level":
+            prefetch = True
         frame = frame.f_back
     return None
 

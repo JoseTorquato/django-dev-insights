@@ -97,7 +97,7 @@ def summarize(entries, slow_threshold_ms):
     positions = {}
     for i, entry in enumerate(entries):
         positions.setdefault(entry["signature"], []).append(i)
-    link_suggestions(similar_sqls, positions)
+    link_suggestions(similar_sqls, positions, entries)
     # most repeated first: that is the one worth looking at
     similar_sqls.sort(key=lambda item: -item["count"])
 

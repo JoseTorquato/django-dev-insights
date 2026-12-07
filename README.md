@@ -311,11 +311,16 @@ The groups of one request are also looked at together:
 - **a loop inside another one** (`for book in author.book_set.all(): book.tags.all()`, whose queries interleave in the request) gives one path from the outer rows, `Author.objects.prefetch_related("book_set__tags")`. Two loops one after the other are not merged;
 - **a deferred foreign key** (`Book.objects.only("title")`, then `book.author`): Django loads `author_id` row by row, and `select_related("author")` on that queryset would raise "cannot be both deferred and traversed", so there is no suggestion. Add the relation to `only()` (`only("title", "author__name").select_related("author")`).
 
+The query that **loaded the rows** (the last one on that table before the N+1) is checked too:
+- a `union()` / `intersection()` / `difference()` (`UNION`, `INTERSECT`, `EXCEPT` in its SQL): Django refuses `select_related` / `prefetch_related` after it (`NotSupportedError`), so there is no suggestion. Apply the fix to each queryset before combining them;
+- `.iterator()` on its line: `prefetch_related` is ignored there without `chunk_size` (Django 4.2) or raises (newer versions), so there is no `prefetch_related` suggestion; `select_related` still is;
+- rows **loaded by a `prefetch_related`** (`for author in Author.objects.prefetch_related("reviews_written")`, then `review.editor` for each review): the fix goes inside the prefetch, `Author.objects.prefetch_related(Prefetch("reviews_written", queryset=Review.objects.select_related("editor")))` (the inner queryset is also in `suggestion.queryset`). It is given only for a reverse ForeignKey / OneToOne prefetch from rows your code loaded; through a ManyToMany, a generic relation or a prefetch inside another, there is no suggestion. The recorder marks the queries run by a prefetch (`origin.prefetch`).
+
 Last, every suggestion must build a query without errors (the `select_related` is compiled to SQL, never executed; `prefetch_related` paths are checked in the models), or it is dropped.
 
 When the named candidates all need the same fix (two models with an `author` FK), the suggestion is given without the model: `queryset.select_related("author")`. A ForeignKey to a proxy model is handled like one to the concrete model. A `unique=True` ForeignKey is still a manager on the other side, so its reverse gets `prefetch_related`; only a `OneToOneField` gets `select_related` in reverse.
 
-It appears in the text output, in the JSON output and panel (`similar_sqls[].suggestion`: `method`, `model`, `field`, `fields`, `relation`, `code`), in the pytest JSON report and in the CI guard's failure message.
+It appears in the text output, in the JSON output and panel (`similar_sqls[].suggestion`: `method`, `model`, `field`, `fields`, `relation`, `code`, and `queryset` for a `Prefetch`), in the pytest JSON report and in the CI guard's failure message.
 
 ## Recording queries without DEBUG
 
