@@ -39,7 +39,11 @@ import uuid
 from datetime import datetime, timezone
 
 DEFAULT_TIMEOUT = 300
-DEFAULT_DATA_DIR = os.path.join(".dev_insights", "measurements")
+DEFAULT_DATA_DIR = ".dev_insights"
+# the tool only ever writes and deletes inside this subfolder of --data-dir
+MEASUREMENTS_DIR = "measurements"
+# the only file names the tool creates there (and the only ones --keep removes)
+_MEASUREMENT_FILE = re.compile(r"^m\d{14}-[0-9a-f]{6}(\.report)?\.json$")
 DEFAULT_KEEP = 50  # measurements kept on disk (two files each)
 # heavy_requests reads at most this much of the end of each log file
 LOG_TAIL_BYTES = 8 * 1024 * 1024
@@ -101,9 +105,9 @@ class Workbench:
         self.log_file = (
             os.path.realpath(os.path.join(self.root, log_file)) if log_file else None
         )
-        self.data_dir = os.path.realpath(
-            os.path.join(self.root, data_dir or DEFAULT_DATA_DIR)
-        )
+        base = os.path.realpath(os.path.join(self.root, data_dir or DEFAULT_DATA_DIR))
+        _check_data_dir(base, self.root)
+        self.data_dir = os.path.join(base, MEASUREMENTS_DIR)
         self.python = python or sys.executable
         self.timeout = int(timeout)
         self.pytest_args = list(pytest_args)
@@ -263,17 +267,24 @@ class Workbench:
         return self._measurement_summary(meta, report, tail)
 
     def _prepare_data_dir(self):
-        """Create the data directory, with a ``.gitignore`` (``*``) at its
-        top inside the project (``.dev_insights/``): measurements hold SQL
-        with parameters and stay out of version control."""
+        """Create the tool's own folder (``<data-dir>/measurements``) with a
+        ``.gitignore`` (``*``) inside it: measurements hold SQL with
+        parameters and stay out of version control. Nothing is written
+        outside this folder, and a folder with files that are not
+        measurements is refused (it is not ours)."""
+        if os.path.isdir(self.data_dir):
+            alien = [
+                name
+                for name in os.listdir(self.data_dir)
+                if name != ".gitignore" and not _MEASUREMENT_FILE.match(name)
+            ]
+            if alien:
+                raise ToolError(
+                    f"{self.data_dir} has files that are not measurements "
+                    f"({', '.join(sorted(alien)[:3])}...): choose another --data-dir"
+                )
         os.makedirs(self.data_dir, exist_ok=True)
-        rel = os.path.relpath(self.data_dir, self.root)
-        top = (
-            os.path.join(self.root, rel.split(os.sep)[0])
-            if not rel.startswith("..")
-            else self.data_dir
-        )
-        ignore = os.path.join(top, ".gitignore")
+        ignore = os.path.join(self.data_dir, ".gitignore")
         if not os.path.exists(ignore):
             with open(ignore, "w", encoding="utf-8") as f:
                 f.write("# written by django-dev-insights-mcp: local data\n*\n")
@@ -282,7 +293,8 @@ class Workbench:
         """Keep the last ``keep`` measurements (two files each)."""
         metas = []
         for name in os.listdir(self.data_dir):
-            if name.endswith(".json") and not name.endswith(".report.json"):
+            # only the tool's own file names, never anything else
+            if _MEASUREMENT_FILE.match(name) and not name.endswith(".report.json"):
                 path = os.path.join(self.data_dir, name)
                 metas.append((os.path.getmtime(path), name))
         metas.sort()
@@ -421,6 +433,20 @@ class Workbench:
             "overall": overall,
             "views": views,
         }
+
+
+def _check_data_dir(base, root):
+    """--data-dir must be a folder of its own: not the project root, not
+    above it (the tool would write next to the project's files)."""
+    base_n, root_n = os.path.normcase(base), os.path.normcase(root)
+    if base_n == root_n:
+        raise ToolError("--data-dir cannot be the project root")
+    try:
+        above = os.path.commonpath([base_n, root_n]) == base_n
+    except ValueError:  # another drive: not above the project
+        above = False
+    if above:
+        raise ToolError("--data-dir cannot be above the project root")
 
 
 def _no_measurement_message(nodeid, returncode, tail):
@@ -579,7 +605,12 @@ def main(argv=None):
         default=os.environ.get("DEV_INSIGHTS_LOG_FILE"),
         help="the JSON Lines request log (DEV_INSIGHTS_LOG_FILE in settings)",
     )
-    parser.add_argument("--data-dir", default=None, help=f"default {DEFAULT_DATA_DIR}")
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help=f"default {DEFAULT_DATA_DIR}; measurements go to "
+        f"<data-dir>/{MEASUREMENTS_DIR}",
+    )
     parser.add_argument("--python", default=None, help="Python that runs pytest")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     parser.add_argument(
@@ -596,15 +627,18 @@ def main(argv=None):
         "(e.g. --pytest-arg=-p --pytest-arg=no:randomly)",
     )
     args = parser.parse_args(argv)
-    bench = Workbench(
-        args.project_root,
-        log_file=args.log_file,
-        data_dir=args.data_dir,
-        python=args.python,
-        timeout=args.timeout,
-        pytest_args=args.pytest_arg,
-        keep=args.keep,
-    )
+    try:
+        bench = Workbench(
+            args.project_root,
+            log_file=args.log_file,
+            data_dir=args.data_dir,
+            python=args.python,
+            timeout=args.timeout,
+            pytest_args=args.pytest_arg,
+            keep=args.keep,
+        )
+    except ToolError as exc:
+        parser.error(str(exc))
     build_server(bench).run("stdio")
 
 

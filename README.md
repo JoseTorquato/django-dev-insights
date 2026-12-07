@@ -487,7 +487,7 @@ Tools:
 | `compare(before_id, after_id)` | Two measurements: per view, before / after / delta of each metric, the N+1 groups fixed and the ones remaining, and an `overall` (`better`, `worse`, `same`). With `after_id="baseline"`: one measurement against the baseline file. |
 | `heavy_requests(limit, sort_by)` | The heaviest recent requests of the dev server, read from `DEV_INSIGHTS_LOG_FILE` (and its `.1` rotation). |
 
-Options: `--project-root` (default: current directory; the server runs pytest there, and `where` paths are relative to it), `--log-file`, `--data-dir` (default `.dev_insights/measurements`), `--keep` (measurements kept, default 50; each is two files, the oldest are removed), `--python` (the interpreter that runs pytest), `--timeout` (seconds, default 300; on timeout the whole process tree, pytest-xdist workers included, is killed at once), `--pytest-arg` (repeatable).
+Options: `--project-root` (default: current directory; the server runs pytest there, and `where` paths are relative to it), `--log-file`, `--data-dir` (default `.dev_insights`; the measurements go to its `measurements/` subfolder, the only place the server writes or deletes; the project root, a folder above it, or a `measurements/` folder with other files are refused), `--keep` (measurements kept, default 50; each is two files with the server's own names, the oldest are removed and nothing else is ever touched), `--python` (the interpreter that runs pytest), `--timeout` (seconds, default 300; on timeout the whole process tree, pytest-xdist workers included, is killed at once), `--pytest-arg` (repeatable).
 
 Errors (an invalid node id, a test that matches nothing, a test that failed before calling a view, an unknown measurement) come back as MCP tool errors (`isError: true`) with a message meant for the agent, including the end of the pytest output when there is one. `heavy_requests` reads only the last 8 MB of each log file.
 
@@ -497,7 +497,7 @@ Safety:
 - the tests it runs **inherit the environment of the MCP client** that started it (variables such as `DJANGO_SETTINGS_MODULE` or database URLs): start it from the environment you would run `pytest` in;
 - it opens **no network connection**: the client talks to it over stdio.
 
-Measurements contain SQL with its parameters. The server writes a `.gitignore` (`*`) in `.dev_insights/` with the first measurement, so they stay out of version control.
+Measurements contain SQL with its parameters. The server writes a `.gitignore` (`*`) inside `<data-dir>/measurements/` with the first measurement, so they stay out of version control.
 
 ### How it relates to other tools
 

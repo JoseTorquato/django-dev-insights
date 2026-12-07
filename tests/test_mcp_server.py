@@ -129,7 +129,7 @@ def test_measurements_are_pruned(project):
         project.measure("test_shop.py::test_ping_twice")["measurement_id"]
         for _ in range(3)
     ]
-    files = sorted(os.listdir(project.data_dir))
+    files = sorted(n for n in os.listdir(project.data_dir) if n != ".gitignore")
     assert len(files) == 4  # 2 measurements x (meta + report)
     with pytest.raises(ToolError, match="unknown measurement"):
         project.compare(ids[0])
@@ -370,7 +370,8 @@ def test_a_damaged_measurement_is_not_followed(project):
 
 def test_first_measurement_writes_a_gitignore(project):
     project.measure("test_shop.py::test_ping_twice")
-    ignore = os.path.join(project.root, ".dev_insights", ".gitignore")
+    ignore = os.path.join(project.root, ".dev_insights", "measurements", ".gitignore")
+    assert not os.path.exists(os.path.join(project.root, ".dev_insights", ".gitignore"))
     with open(ignore, encoding="utf-8") as f:
         assert f.read().splitlines()[-1] == "*"
 
@@ -391,3 +392,62 @@ def test_heavy_requests_clips_long_fields(tmp_path):
     ]
     assert len(request["path"]) < 500
     assert len(request["similar"][0]["signature"]) < 500
+
+
+# ---- data loss review: --keep and the .gitignore never touch other files ----------
+
+
+def _alien_files(folder):
+    os.makedirs(folder, exist_ok=True)
+    names = [
+        "dev_insights_baseline.json",
+        "package.json",
+        "tsconfig.json",
+        "users.json",
+    ]
+    for name in names:
+        with open(os.path.join(folder, name), "w") as f:
+            f.write("{}")
+    return names
+
+
+def test_keep_never_deletes_files_that_are_not_measurements(project):
+    fixtures = os.path.join(project.root, "fixtures")
+    names = _alien_files(fixtures)
+    bench = Workbench(
+        project.root,
+        data_dir="fixtures",
+        keep=1,
+        pytest_args=project.pytest_args_for_tests,
+        timeout=120,
+    )
+    for _ in range(2):
+        bench.measure("test_shop.py::test_ping_twice")
+    assert sorted(os.listdir(fixtures)) == sorted(names + ["measurements"])
+    assert not os.path.exists(os.path.join(fixtures, ".gitignore"))
+    kept = [n for n in os.listdir(bench.data_dir) if n != ".gitignore"]
+    assert len(kept) == 2  # keep=1: one measurement, two files
+
+
+@pytest.mark.parametrize("data_dir", [".", "..", "../.."])
+def test_data_dir_at_or_above_the_project_root_is_refused(tmp_path, data_dir):
+    root = tmp_path / "a" / "b"
+    root.mkdir(parents=True)
+    with pytest.raises(ToolError, match="project root"):
+        Workbench(root, data_dir=data_dir)
+
+
+def test_a_measurements_folder_with_other_files_is_refused(project):
+    folder = os.path.join(project.root, "custom", "measurements")
+    names = _alien_files(folder)
+    bench = Workbench(
+        project.root, data_dir="custom", pytest_args=project.pytest_args_for_tests
+    )
+    with pytest.raises(ToolError, match="not measurements"):
+        bench.measure("test_shop.py::test_ping_twice")
+    assert sorted(os.listdir(folder)) == sorted(names)  # untouched, no .gitignore
+
+
+def test_the_root_gitignore_is_never_written(project):
+    project.measure("test_shop.py::test_ping_twice")
+    assert not os.path.exists(os.path.join(project.root, ".gitignore"))
