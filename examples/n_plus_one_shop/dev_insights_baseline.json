@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "views": {
+    "GET shop:author_books": {"queries": 4, "similar_queries": 3, "templates": 0},
+    "GET shop:book_list": {"queries": 7, "similar_queries": 6, "templates": 0},
+    "GET shop:book_tags": {"queries": 7, "similar_queries": 6, "templates": 0},
+    "GET shop:books_page": {"queries": 7, "similar_queries": 6, "templates": 1}
+  }
+}
