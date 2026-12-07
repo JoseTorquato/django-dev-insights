@@ -38,4 +38,4 @@ python examples/eval/harness.py --live --base-url http://127.0.0.1:8080/v1 \
     --model <name> --workdir <dir> --out results.json
 ```
 
-`--dry-run` is the default. `--live` only talks to `--base-url`; a host other than localhost needs `--allow-remote`. `--tasks fk,m2m` runs a subset, `--pytest-arg` adds pytest arguments, and `EVAL_API_KEY` sets a bearer token if the server wants one.
+`--dry-run` is the default. `--live` only talks to `--base-url` (never through `HTTP_PROXY`); a host other than localhost needs `--allow-remote`. `--thinking off` (the default) sends `enable_thinking=false`: with thinking on, long tasks can spend the whole budget thinking and never answer; the choice is recorded in the results. The file tools refuse absolute, drive and UNC paths before touching the disk. `--tasks fk,m2m` runs a subset, `--pytest-arg` adds pytest arguments, and `EVAL_API_KEY` sets a bearer token if the server wants one.

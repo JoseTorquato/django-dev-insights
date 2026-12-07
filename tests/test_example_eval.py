@@ -152,6 +152,9 @@ def test_live_mode_against_a_fake_local_server(harness, env, tmp_path):
     assert result["speed"]["generation_tok_s"] == 50.0  # 20 tokens / 0.4 s
     request = fake.requests[0]
     assert request["model"] == "test-model"
+    # thinking off by default, recorded in the results
+    assert request["chat_template_kwargs"] == {"enable_thinking": False}
+    assert summary["thinking"] == "off"
     assert {t["function"]["name"] for t in request["tools"]} == {
         "measure",
         "compare",
@@ -171,6 +174,9 @@ def test_sandbox_only_edits_shop(harness, env, tmp_path):
         "replace_in_file", {"path": "tests/test_views.py", "old": "a", "new": "b"}
     )
     assert "error" in box.call("read_file", {"path": "../../etc/passwd"})
+    for unsafe in ("//10.255.255.1/share/x.py", r"\\host\x.py", "C:/x.py", "/etc/x"):
+        error = box.call("read_file", {"path": unsafe})["error"]
+        assert "relative to the project" in error
     assert "content" in box.call("read_file", {"path": "shop/views.py"})
 
 

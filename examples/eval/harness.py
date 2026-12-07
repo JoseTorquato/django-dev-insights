@@ -194,7 +194,16 @@ class Sandbox:
         self.edits = 0
 
     def _path(self, path, write=False):
-        full = os.path.realpath(os.path.join(self.root, str(path)))
+        path = str(path)
+        # checked on the text first: resolving a UNC path (//host/share)
+        # would open a network connection
+        if (
+            path.startswith(("\\", "/"))
+            or (len(path) > 1 and path[1] == ":")
+            or os.path.isabs(path)
+        ):
+            raise ValueError("use a path relative to the project")
+        full = os.path.realpath(os.path.join(self.root, path))
         if os.path.commonpath([full, self.root]) != self.root:
             raise ValueError("path outside the project")
         rel = os.path.relpath(full, self.root).replace(os.sep, "/")
@@ -295,28 +304,34 @@ class ScriptedModel:
 class OpenAICompatibleModel:
     """--live: POST {base_url}/chat/completions (llama-server, vLLM, ...)."""
 
-    def __init__(self, base_url, model, timeout=600, api_key=None):
+    def __init__(self, base_url, model, timeout=600, api_key=None, thinking="off"):
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model = model
         self.timeout = timeout
         self.api_key = api_key
+        self.thinking = thinking
 
     def chat(self, messages):
-        body = json.dumps(
-            {
-                "model": self.model,
-                "messages": messages,
-                "tools": TOOLS,
-                "tool_choice": "auto",
-                "temperature": 0,
-            }
-        ).encode("utf-8")
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "tools": TOOLS,
+            "tool_choice": "auto",
+            "temperature": 0,
+        }
+        if self.thinking == "off":
+            # long agent tasks: with thinking on, the model can spend the whole
+            # budget thinking and never answer (motor, real-use test)
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        body = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         request = urllib.request.Request(self.url, data=body, headers=headers)
         start = time.perf_counter()
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+        # never through HTTP_PROXY: the model server is local
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=self.timeout) as response:
             data = json.load(response)
         elapsed = time.perf_counter() - start
         choice = data["choices"][0]
@@ -459,6 +474,12 @@ def main(argv=None):
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--api-key", default=os.environ.get("EVAL_API_KEY"))
     parser.add_argument("--allow-remote", action="store_true")
+    parser.add_argument(
+        "--thinking",
+        choices=["off", "on"],
+        default="off",
+        help="model thinking (default off: enable_thinking=false)",
+    )
     parser.add_argument("--workdir", default=None, help="where the copies go")
     parser.add_argument("--out", default=None, help="write the results as JSON")
     parser.add_argument("--tasks", default=",".join(t["id"] for t in TASKS))
@@ -478,7 +499,9 @@ def main(argv=None):
     results = []
     for task in tasks:
         model = (
-            OpenAICompatibleModel(args.base_url, args.model, api_key=args.api_key)
+            OpenAICompatibleModel(
+                args.base_url, args.model, api_key=args.api_key, thinking=args.thinking
+            )
             if args.live
             else ScriptedModel(task)
         )
@@ -488,6 +511,7 @@ def main(argv=None):
         "mode": "live" if args.live else "dry-run",
         "model": args.model if args.live else None,
         "base_url": args.base_url if args.live else None,
+        "thinking": args.thinking if args.live else None,
         "tasks": results,
         "totals": {
             "tasks": len(results),
