@@ -154,7 +154,7 @@ def test_measure_timeout(project):
         ("-x", "not a pytest option"),
         ("--rootdir=/", "not a pytest option"),
         ("../outside.py::test_x", "inside the project root"),
-        (os.path.abspath(__file__) + "::test_x", "inside the project root"),
+        (os.path.abspath(__file__) + "::test_x", "relative to the project root"),
         ("nope.py::test_x", "not found"),
         ("shop/templates", "not found"),
     ],
@@ -321,3 +321,73 @@ def test_heavy_requests_never_keeps_the_log_open(tmp_path):
     # rotation happened between reads: the current file stayed under the limit
     assert os.path.getsize(tmp_path / "requests.jsonl") <= 200
     os.replace(tmp_path / "requests.jsonl", tmp_path / "moved.jsonl")
+
+
+# ---- security review: nothing touches the disk (or the network) for paths
+# that are not relative to the project ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "nodeid, message",
+    [
+        ("//10.255.255.1/share/test_x.py", "relative to the project root"),
+        (r"\\host\share\test_x.py", "relative to the project root"),
+        ("C:/x.py::test_x", "relative to the project root"),
+        ("C:x.py", "relative to the project root"),
+        ("/etc/x.py", "relative to the project root"),
+        ("@x.py", "not an @file"),
+    ],
+)
+def test_unsafe_node_ids_are_refused_before_any_disk_or_network_access(
+    tmp_path, monkeypatch, nodeid, message
+):
+    import socket
+    import time
+
+    bench = Workbench(tmp_path)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(f"touched the disk or the network: {args!r}")
+
+    for name in ("realpath", "isfile", "exists", "commonpath"):
+        monkeypatch.setattr(os.path, name, forbidden)
+    monkeypatch.setattr(os, "stat", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    start = time.perf_counter()
+    with pytest.raises(ToolError, match=message):
+        bench.measure(nodeid)
+    assert time.perf_counter() - start < 1
+
+
+def test_a_damaged_measurement_is_not_followed(project):
+    os.makedirs(project.data_dir, exist_ok=True)
+    with open(os.path.join(project.data_dir, "m1.json"), "w") as f:
+        json.dump({"id": "m1", "nodeid": "x", "report": "../../../secret.json"}, f)
+    with pytest.raises(ToolError, match="damaged"):
+        project.compare("m1")
+
+
+def test_first_measurement_writes_a_gitignore(project):
+    project.measure("test_shop.py::test_ping_twice")
+    ignore = os.path.join(project.root, ".dev_insights", ".gitignore")
+    with open(ignore, encoding="utf-8") as f:
+        assert f.read().splitlines()[-1] == "*"
+
+
+def test_heavy_requests_clips_long_fields(tmp_path):
+    _log(
+        tmp_path / "requests.jsonl",
+        [
+            {
+                "path": "/" + "p" * 5000,
+                "queries": 9,
+                "similar": [{"count": 2, "signature": "S" * 5000, "where": "w"}],
+            }
+        ],
+    )
+    (request,) = Workbench(tmp_path, log_file="requests.jsonl").heavy_requests()[
+        "requests"
+    ]
+    assert len(request["path"]) < 500
+    assert len(request["similar"][0]["signature"]) < 500

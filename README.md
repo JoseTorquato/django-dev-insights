@@ -493,10 +493,11 @@ Errors (an invalid node id, a test that matches nothing, a test that failed befo
 
 Safety:
 - it **only reads** the configured log file and the measurements it wrote. It opens, reads and closes the log on each call and never keeps it open: on Windows, a reader that keeps the file open delays the rotation, and the log grows past `DEV_INSIGHTS_LOG_MAX_BYTES`;
-- it **only runs** `python -m pytest <node id>` for a test file inside the project root, with a timeout. A node id that starts with `-` (a pytest option) or points outside the root is refused;
+- it **only runs** `python -m pytest <node id>` for a test file inside the project root, with a timeout. A node id that starts with `-` (a pytest option) or `@` (an arguments file), an absolute path, a drive (`C:`) or a UNC path (`//host/share`), or one that points outside the root is refused, before the disk is touched;
+- the tests it runs **inherit the environment of the MCP client** that started it (variables such as `DJANGO_SETTINGS_MODULE` or database URLs): start it from the environment you would run `pytest` in;
 - it opens **no network connection**: the client talks to it over stdio.
 
-Measurements contain SQL with its parameters: keep `.dev_insights/` out of version control.
+Measurements contain SQL with its parameters. The server writes a `.gitignore` (`*`) in `.dev_insights/` with the first measurement, so they stay out of version control.
 
 ### How it relates to other tools
 

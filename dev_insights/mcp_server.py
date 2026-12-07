@@ -46,6 +46,9 @@ LOG_TAIL_BYTES = 8 * 1024 * 1024
 # pytest exit codes: 4 = usage error (e.g. node id not found), 5 = no tests ran
 _NO_MATCH = (4, 5)
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_REPORT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}\.report\.json$")
+_DRIVE = re.compile(r"^[A-Za-z]:")
+_FIELD_CHARS = 400  # longest string field sent back from the request log
 _SORT_KEYS = ("queries", "similar_queries", "total_time_ms", "db_time_ms")
 _EXAMPLE_CHARS = 400
 _TOP = 5
@@ -62,12 +65,19 @@ def _short(sql):
     return sql
 
 
+def _clip(value):
+    """Strings cut to ``_FIELD_CHARS`` (a log line can be huge)."""
+    if isinstance(value, str) and len(value) > _FIELD_CHARS:
+        return value[:_FIELD_CHARS] + "..."
+    return value
+
+
 def _group(item):
     """A similar / slow group, trimmed for the agent."""
     out = {"count": item.get("count", 1)}
     for key in ("signature", "time_ms", "where", "suggestion"):
         if item.get(key) is not None:
-            out[key] = item[key]
+            out[key] = _clip(item[key])
     sql = item.get("example") or item.get("sql")
     if sql:
         out["example"] = _short(sql)
@@ -154,7 +164,7 @@ class Workbench:
     @staticmethod
     def _request_summary(r):
         out = {
-            key: r.get(key)
+            key: _clip(r.get(key))
             for key in (
                 "time",
                 "method",
@@ -182,11 +192,27 @@ class Workbench:
         nodeid = nodeid.strip()
         if nodeid.startswith("-") or "\x00" in nodeid or "\n" in nodeid:
             raise ToolError("nodeid must be a test id, not a pytest option")
+        if nodeid.startswith("@"):  # pytest reads arguments from that file
+            raise ToolError("nodeid must be a test id, not an @file")
         path = nodeid.split("::", 1)[0]
-        full = os.path.realpath(os.path.join(self.root, path))
-        if os.path.commonpath([full, self.root]) != self.root:
+        # checked on the text, before any disk access: resolving a UNC path
+        # (//host/share) would open a network connection (SMB)
+        if (
+            path.startswith(("\\", "//", "/"))
+            or _DRIVE.match(path)
+            or os.path.isabs(path)
+            or os.path.splitdrive(path)[0]
+        ):
+            raise ToolError("the test file must be a path relative to the project root")
+        try:
+            full = os.path.realpath(os.path.join(self.root, path))
+            inside = os.path.commonpath([full, self.root]) == self.root
+            exists = inside and os.path.isfile(full)
+        except (ValueError, OSError):
             raise ToolError("the test file must be inside the project root")
-        if not (os.path.isfile(full) and full.endswith(".py")):
+        if not inside:
+            raise ToolError("the test file must be inside the project root")
+        if not (exists and full.endswith(".py")):
             raise ToolError(f"test file not found in the project: {path}")
         return nodeid
 
@@ -199,7 +225,7 @@ class Workbench:
         nodeid = self._check_nodeid(nodeid)
         stamp = datetime.now(timezone.utc)
         measurement_id = f"m{stamp:%Y%m%d%H%M%S}-{uuid.uuid4().hex[:6]}"
-        os.makedirs(self.data_dir, exist_ok=True)
+        self._prepare_data_dir()
         report_path = os.path.join(self.data_dir, f"{measurement_id}.report.json")
         cmd = [
             self.python,
@@ -235,6 +261,22 @@ class Workbench:
             json.dump(meta, f, indent=2)
         self._prune()
         return self._measurement_summary(meta, report, tail)
+
+    def _prepare_data_dir(self):
+        """Create the data directory, with a ``.gitignore`` (``*``) at its
+        top inside the project (``.dev_insights/``): measurements hold SQL
+        with parameters and stay out of version control."""
+        os.makedirs(self.data_dir, exist_ok=True)
+        rel = os.path.relpath(self.data_dir, self.root)
+        top = (
+            os.path.join(self.root, rel.split(os.sep)[0])
+            if not rel.startswith("..")
+            else self.data_dir
+        )
+        ignore = os.path.join(top, ".gitignore")
+        if not os.path.exists(ignore):
+            with open(ignore, "w", encoding="utf-8") as f:
+                f.write("# written by django-dev-insights-mcp: local data\n*\n")
 
     def _prune(self):
         """Keep the last ``keep`` measurements (two files each)."""
@@ -289,7 +331,13 @@ class Workbench:
             raise ToolError(f"unknown measurement id: {measurement_id}")
         with open(path, encoding="utf-8") as f:
             meta = json.load(f)
-        with open(os.path.join(self.data_dir, meta["report"]), encoding="utf-8") as f:
+        report = meta.get("report")
+        if not isinstance(report, str) or not _REPORT_NAME.match(report):
+            raise ToolError(f"measurement {measurement_id} is damaged")
+        report_path = os.path.realpath(os.path.join(self.data_dir, report))
+        if os.path.dirname(report_path) != self.data_dir:
+            raise ToolError(f"measurement {measurement_id} is damaged")
+        with open(report_path, encoding="utf-8") as f:
             return meta, json.load(f)
 
     # ---- compare --------------------------------------------------------------
