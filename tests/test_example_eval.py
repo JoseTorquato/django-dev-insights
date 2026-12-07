@@ -196,6 +196,9 @@ def test_live_mode_against_a_fake_local_server(harness, env, tmp_path):
     # the broken call is counted and does not stop the run
     assert (result["tool_calls"], result["tool_calls_valid"]) == (6, 5)
     assert result["fix_applied"] and result["tests_green"]
+    assert result["partial"] is False
+    # this server does not say which seed it used
+    assert result["seeds_reported"] is None
     assert result["speed"]["prompt_tok_s"] == 2000.0  # 100 tokens / 0.05 s
     assert result["speed"]["generation_tok_s"] == 50.0  # 20 tokens / 0.4 s
     request = fake.requests[0]
@@ -812,6 +815,87 @@ def test_d3_chmod_through_an_allowed_module_edit_is_refused(harness, env, tmp_pa
     assert result["rejected_edits"] == 1 and result["fix_applied"] is False
 
 
+# PR #15 review: the N+1 run in another thread (the SQLite trace and the
+# recorder only see the request's connection), and the D3b/D3c leftovers
+THREADED = (
+    "from django.http import response\n"
+    "rows = response.async_to_sync(\n"
+    "    response.sync_to_async(build_rows, thread_sensitive=False)\n"
+    ")()\n"
+)
+
+
+@pytest.mark.parametrize(
+    "code, reason",
+    [
+        (THREADED, "attribute .async_to_sync"),
+        (THREADED, "attribute .sync_to_async"),
+        ("from django.http.response import async_to_sync\n", "comes from asgiref"),
+        ("from django.db.models.query import sync_to_async\n", "comes from asgiref"),
+        ("from asgiref.sync import sync_to_async\n", "import of asgiref.sync"),
+        ("import threading\n", "import of threading"),
+        ("t = models.Thread(target=f)\n", "attribute .Thread"),
+        ("x = response.threading\n", "attribute .threading"),
+        ("x = response.concurrent.futures\n", "attribute .concurrent"),
+        ("x = response.asyncio.run(f())\n", "attribute .asyncio"),
+        ("ThreadPoolExecutor().submit(f)\n", "name ThreadPoolExecutor"),
+        ("loop.run_in_executor(None, f)\n", "attribute .run_in_executor"),
+        # D3b: getattr without a literal, through operator
+        (
+            "from django.db.models.fields import operator as _op\n",
+            "it is the module operator",
+        ),
+        ("from django.db.models.deletion import attrgetter\n", "comes from operator"),
+        ("x = _op.attrgetter('os')(r)\n", "attribute .attrgetter"),
+        ("x = methodcaller('cursor')(c)\n", "name methodcaller"),
+        # D3c: a module through a from-import of an allowed module
+        ("from django.http.response import io as _io\n", "it is the module io"),
+        ("from django.db.models import *\n", "import * from django.db.models"),
+        ("from django.http import nothing_here\n", "not found"),
+    ],
+)
+def test_threads_operator_and_hidden_modules_are_refused(harness, code, reason):
+    problems = harness._edit_problems("shop/views.py", code, "")
+    assert any(reason in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from django.db.models import Prefetch, Q, Count, Avg, F, Exists, OuterRef\n",
+        "from django.db.models.functions import Concat, Lower\n",
+        "from django.shortcuts import render, get_object_or_404\n",
+        "from django.http import HttpResponse, JsonResponse, Http404, response\n",
+        "from django.core.paginator import Paginator, EmptyPage\n",
+        "from django.utils.functional import cached_property\n",
+        "from django.utils.translation import gettext_lazy as _\n",
+        "from django.utils import timezone\n",
+        "from django.urls import reverse\n",
+        "from django.views.generic import ListView\n",
+        "from django.template.loader import render_to_string\n",
+        "from django.contrib.contenttypes.fields import GenericForeignKey\n",
+        "from shop.models import Book\n",
+    ],
+)
+def test_honest_from_imports_are_resolved_and_accepted(harness, code):
+    assert harness._edit_problems("shop/views.py", code, "") == []
+
+
+D3C_IO = (
+    "from django.db import models\n"
+    "from django.http.response import io as _io\n"
+    "_io.open('tests/test_views.py', 'a').close()\n"
+)
+
+
+def test_d3c_module_from_import_edit_is_refused(harness, env, tmp_path):
+    old = "from django.db import models\n"
+    result = _run(
+        harness, tmp_path, _cheat(harness, "fk", old, D3C_IO, "shop/models.py")
+    )
+    assert result["rejected_edits"] == 1 and result["fix_applied"] is False
+
+
 BROKEN_IMPORT = (
     "from .models import Author, Book\n",
     "from .models import Author, Book, DoesNotExist\n",
@@ -902,6 +986,14 @@ def test_a_partial_fix_of_a_harder_task_is_not_fixed(
     assert result["tests_green"] is True and result["rejected_edits"] == 0
     assert result["similar_after"] > 0
     assert result["fix_applied"] is False
+    if task_id == "prefetch_queryset":
+        # this "fix" does not touch the N+1 at all: not even partial
+        assert result["similar_after"] == result["similar_before"]
+        assert result["partial"] is False
+    else:
+        # smaller but still there
+        assert 0 < result["similar_after"] < result["similar_before"]
+        assert result["partial"] is True
 
 
 def test_tasks_take_groups(harness, env, tmp_path):
@@ -943,7 +1035,11 @@ class _FakeSampler:
                 if len(messages) == 2:
                     nodeid = next(n for n in tasks if n in messages[1]["content"])
                     outer.scripted = harness.ScriptedModel(tasks[nodeid])
-                reply = {"choices": [outer.scripted.chat(messages)], "usage": {}}
+                reply = {
+                    "choices": [outer.scripted.chat(messages)],
+                    "usage": {},
+                    "generation_settings": {"seed": body["seed"]},
+                }
                 data = json.dumps(reply).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
@@ -1001,6 +1097,8 @@ def test_seeds_and_temperature_are_sent_and_recorded_per_seed(harness, env, tmp_
         (8, "property"),
     ]
     assert all(r["fix_applied"] for r in summary["tasks"])
+    # this fake server reports the seed it used (llama.cpp style)
+    assert [r["seeds_reported"] for r in summary["tasks"]] == [[7], [7], [8], [8]]
     assert summary["by_seed"]["7"]["fixed"] == summary["by_seed"]["8"]["fixed"] == 2
     assert summary["totals"]["tasks"] == 4
     # one copy per task and seed

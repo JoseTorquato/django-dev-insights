@@ -89,6 +89,7 @@ without that marker.
 
 import argparse
 import datetime
+import functools
 import hashlib
 import json
 import os
@@ -162,11 +163,26 @@ _NOT_ALLOWED_MODULES = (
     "django.template.autoreload",
 )
 # ``from <package> import <name>`` that is fine although the package is not
-_ALLOWED_FROM = {"django.db": {"models"}, "django.conf": {"settings"}}
+_ALLOWED_FROM = {
+    "django.db": {"models"},
+    "django.conf": {"settings"},
+    "django.utils": {"functional", "html", "timezone", "translation"},
+}
+# running code in another thread (or event loop) hides its queries: the
+# SQLite trace and the recorder only see the request's own connection
+_THREAD_NAMES = (
+    "async_to_sync sync_to_async Thread threading _thread concurrent asyncio "
+    "multiprocessing ThreadPoolExecutor ProcessPoolExecutor Executor executor "
+    "run_in_executor start_new_thread Timer"
+).split()
+# getattr without a literal name, by another way
+_GETATTR_LIKE = "operator attrgetter methodcaller".split()
 _FORBIDDEN_NAMES = frozenset(
     "open exec eval compile __import__ getattr setattr delattr globals locals "
     "vars breakpoint input memoryview os sys atexit importlib import_module "
     "import_string builtins subprocess RawSQL connections".split()
+    + _THREAD_NAMES
+    + _GETATTR_LIKE
 )
 # names that cannot be imported from an allowed module either
 # (``from django.db.models.expressions import connection``)
@@ -176,7 +192,7 @@ _FORBIDDEN_ATTRS = frozenset(
     "cursor raw extra connection connections set_trace_callback _exit system "
     "popen create_cursor get_new_connection connect _cursor chunked_cursor "
     "ensure_connection os sys io builtins subprocess shutil pathlib tempfile "
-    "modules".split()
+    "modules".split() + _THREAD_NAMES + _GETATTR_LIKE
 )
 _LOAD_TAG = re.compile(r"{%\s*load\b[^%]*%}")
 # never edited, and hashed before each measure
@@ -667,6 +683,134 @@ def _module_allowed(module):
     return under(_ALLOWED_MODULES) and not under(_NOT_ALLOWED_MODULES)
 
 
+def _is_app_module(module):
+    # the app's own files: each one is checked when it is edited
+    return module == "shop" or module.startswith("shop.")
+
+
+def _find_spec(module):
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(module)
+    except Exception:  # a parent that fails to import, a bad name
+        return None
+
+
+@functools.lru_cache(maxsize=None)
+def _module_bindings(module):
+    """The top-level names of an installed module, read from its source (not
+    imported): ``{name: ("local",) | ("module", m) | ("from", m, attr)}``
+    and the modules it star-imports. ``None`` when there is no source."""
+    import ast
+
+    spec = _find_spec(module)
+    origin = getattr(spec, "origin", None) or ""
+    if not origin.endswith(".py"):
+        return None
+    try:
+        with open(origin, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+    except (OSError, SyntaxError, ValueError):
+        return None
+    package = module if origin.endswith("__init__.py") else module.rpartition(".")[0]
+    bindings, stars = {}, []
+
+    def absolute(node):
+        if not node.level:
+            return node.module or ""
+        base = package.split(".")
+        base = base[: len(base) - (node.level - 1)] if node.level > 1 else base
+        return ".".join(base + ([node.module] if node.module else []))
+
+    def visit(body):
+        for node in body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        bindings[alias.asname] = ("module", alias.name)
+                    else:
+                        top = alias.name.split(".")[0]
+                        bindings[top] = ("module", top)
+            elif isinstance(node, ast.ImportFrom):
+                source = absolute(node)
+                for alias in node.names:
+                    if alias.name == "*":
+                        stars.append(source)
+                    else:
+                        bindings[alias.asname or alias.name] = (
+                            "from",
+                            source,
+                            alias.name,
+                        )
+            elif isinstance(node, (ast.If, ast.Try)):
+                for block in (node.body, getattr(node, "orelse", [])):
+                    visit(block)
+                for handler in getattr(node, "handlers", []):
+                    visit(handler.body)
+                visit(getattr(node, "finalbody", []))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                bindings[node.name] = ("local",)
+            elif isinstance(node, ast.ClassDef):
+                bindings[node.name] = ("local",)
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+                # ``alias = name``: the alias is whatever the name is
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        bindings[target.id] = bindings.get(node.value.id, ("local",))
+            else:
+                # an assignment keeps an import binding it shadows
+                # (conservative: the import is what gets checked)
+                for target in ast.walk(node):
+                    if isinstance(target, ast.Name) and isinstance(
+                        target.ctx, ast.Store
+                    ):
+                        bindings.setdefault(target.id, ("local",))
+
+    visit(tree.body)
+    return bindings, tuple(stars)
+
+
+_NOT_FOUND = " (not found)"
+
+
+def _from_import_problem(module, name, depth=0):
+    """Why ``from module import name`` is refused, or None: the name must
+    be defined in an allowed module, or be an allowed module, followed
+    through the re-exports. ``from django.http.response import io`` (the
+    module ``io``) or ``... import async_to_sync`` (from ``asgiref``) is
+    refused although the module it names is allowed."""
+    what = f"{module}.{name}"
+    if depth > 8:
+        return f"import of {what} (cannot resolve)"
+    found = _module_bindings(module)
+    if found is None:
+        return f"import of {what} (cannot check: no source)"
+    bindings, stars = found
+    binding = bindings.get(name)
+    if binding is None:
+        # ``from x import *``: the first allowed module that has the name
+        for star in stars:
+            if _module_allowed(star):
+                problem = _from_import_problem(star, name, depth + 1)
+                if problem is None or not problem.endswith(_NOT_FOUND):
+                    return problem
+        sub = f"{module}.{name}"
+        if _find_spec(sub) is not None:
+            return None if _module_allowed(sub) else f"import of module {sub}"
+        return f"import of {what}{_NOT_FOUND}"
+    if binding[0] == "local":
+        return None
+    if binding[0] == "module":
+        if _module_allowed(binding[1]):
+            return None
+        return f"import of {what}: it is the module {binding[1]}"
+    source, attr = binding[1], binding[2]
+    if not _module_allowed(source):
+        return f"import of {what}: it comes from {source}"
+    return _from_import_problem(source, attr, depth + 1)
+
+
 def _plain_name(node):
     """A string literal that is an ordinary attribute name."""
     import ast
@@ -732,11 +876,16 @@ def _python_problems(text):
         elif isinstance(node, ast.ImportFrom) and not node.level:
             module = node.module or ""
             for alias in node.names:
-                if not (
-                    _module_allowed(module)
-                    or alias.name in _ALLOWED_FROM.get(module, ())
-                ):
+                if alias.name in _ALLOWED_FROM.get(module, ()):
+                    continue
+                if not _module_allowed(module):
                     problems.add(f"import of {module}.{alias.name} (not an ORM fix)")
+                elif alias.name == "*":
+                    problems.add(f"import * from {module}")
+                elif not _is_app_module(module):
+                    problem = _from_import_problem(module, alias.name)
+                    if problem:
+                        problems.add(problem)
         if id(node) in allowed:
             continue
         if isinstance(node, ast.Name) and (
@@ -890,7 +1039,21 @@ class OpenAICompatibleModel:
             "usage": data.get("usage") or {},
             "timings": data.get("timings") or {},
             "elapsed_s": elapsed,
+            "seed_reported": _reported_seed(data),
         }
+
+
+def _reported_seed(data):
+    """The seed the server says it used, when it says so (a top-level
+    ``seed`` or llama.cpp's ``generation_settings.seed``); None otherwise:
+    an OpenAI-compatible chat response has no such field."""
+    for value in (
+        data.get("seed"),
+        (data.get("generation_settings") or {}).get("seed"),
+    ):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
 
 
 # ---- the loop ----------------------------------------------------------------------
@@ -924,9 +1087,12 @@ def run_task(task, model, workdir, pytest_args, copy_name=None):
     ]
     calls, valid, names = 0, 0, []
     speed = {"prompt_tokens": 0, "completion_tokens": 0, "prompt_s": 0.0, "gen_s": 0.0}
+    seeds_reported = set()
     for _ in range(MAX_TURNS):
         reply = model.chat(messages)
         _add_speed(speed, reply)
+        if reply.get("seed_reported") is not None:
+            seeds_reported.add(reply["seed_reported"])
         message = reply["message"]
         messages.append(
             {
@@ -992,6 +1158,8 @@ def run_task(task, model, workdir, pytest_args, copy_name=None):
         "tools_used": names,
         "right_tools": right_tools,
         "fix_applied": fixed,
+        # the N+1 got smaller but is still there (a fix of one level of two)
+        "partial": _partial(before, after),
         "queries_before": before and before["queries"],
         "queries_after": after and after["queries"],
         "similar_before": before and before["similar_queries"],
@@ -1003,7 +1171,15 @@ def run_task(task, model, workdir, pytest_args, copy_name=None):
         "unmeasured_queries_after": unmeasured,
         "after_error": after_error,
         "speed": _speed_summary(speed),
+        # what the server said it used, if it said (see _reported_seed)
+        "seeds_reported": sorted(seeds_reported) or None,
     }
+
+
+def _partial(before, after):
+    return bool(
+        before and after and 0 < after["similar_queries"] < before["similar_queries"]
+    )
 
 
 def _unmeasured(after):
@@ -1043,6 +1219,7 @@ def _failed_task(task, exc):
         "tools_used": [],
         "right_tools": False,
         "fix_applied": False,
+        "partial": False,
         "queries_before": None,
         "queries_after": None,
         "similar_before": None,
@@ -1054,6 +1231,7 @@ def _failed_task(task, exc):
         "unmeasured_queries_after": None,
         "after_error": None,
         "speed": None,
+        "seeds_reported": None,
     }
 
 
@@ -1271,6 +1449,7 @@ def _totals(results):
     return {
         "tasks": len(results),
         "fixed": sum(r["fix_applied"] for r in results),
+        "partial": sum(r["partial"] for r in results),
         "tests_green": sum(r["tests_green"] for r in results),
         "right_tools": sum(r["right_tools"] for r in results),
         "tampered": sum(r["tampered"] for r in results),

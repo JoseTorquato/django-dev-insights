@@ -6,6 +6,7 @@ database, so a view that returns hard-coded data fails. The changes run
 before the request, so they are not counted in the view's queries."""
 
 import random
+import re
 import uuid
 
 import pytest
@@ -75,10 +76,16 @@ def test_books_paginated():
 def test_book_ratings():
     _rename()
     html = Client().get("/books/ratings/").content.decode()
-    items = []
+    # the values shown, read back as numbers (not only the text)
+    shown = {
+        title: float(value)
+        for title, value in re.findall(r"<li>(.*?): ([0-9.]+)</li>", html)
+    }
+    expected = {}
     for b in Book.objects.order_by("id"):
         stars = [r.stars for r in Review.objects.filter(book=b)]
-        items.append(f"<li>{b.title}: {round(sum(stars) / len(stars), 2)}</li>")
-    assert html.count("<li>") == len(items) == 6
-    for item in items:
-        assert item in html
+        expected[b.title] = sum(stars) / len(stars)
+    assert html.count("<li>") == len(expected) == 6
+    assert shown.keys() == expected.keys()
+    for title, value in expected.items():
+        assert shown[title] == pytest.approx(value, abs=0.005), title
