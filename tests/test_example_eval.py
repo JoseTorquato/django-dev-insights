@@ -40,25 +40,33 @@ def _line(path, text):
 
 
 def test_each_planted_n_plus_one_is_measured_where_it_is(harness, env, tmp_path):
+    hard = "shop/views_hard.py"
     expected = {
-        "fk": ("book.author.name", 7, 6),
-        "m2m": ("book.tags.all()", 7, 6),
-        "reverse_fk": ("a.book_set.all()", 4, 3),
+        "fk": ("shop/views.py", "book.author.name", 7, 6),
+        "m2m": ("shop/views.py", "book.tags.all()", 7, 6),
+        "reverse_fk": ("shop/views.py", "a.book_set.all()", 4, 3),
         # from the template: the origin is the render() line of the view
-        "template": ("return render(", 7, 6),
+        "template": ("shop/views.py", "return render(", 7, 6),
+        # 3 authors x their books, then 6 books x their tags (largest first)
+        "nested": (hard, "sorted(tag.name for tag in book.tags.all())", 10, 9),
+        # 3 tags x 6 prefetched books, each author loaded alone
+        "prefetch_queryset": (hard, 'f"{book.title} by {book.author.name}"', 20, 18),
+        # count + page + 3 authors + 3 tag lists
+        "paginated": (hard, '"author": book.author.name,', 8, 6),
+        # from the template, but through the property: its line in models.py
+        "property": ("shop/models.py", "self.review_set.all()", 7, 6),
     }
+    assert set(expected) == {t["id"] for t in harness.TASKS}
     for task in harness.TASKS:
         box = harness.Sandbox(str(tmp_path), task["id"], [])
         result = box.bench.measure(task["nodeid"])
         (request,) = result["requests"]
-        text, queries, similar = expected[task["id"]]
+        path, text, queries, similar = expected[task["id"]]
         assert request["view"] == task["view"]
         assert request["metrics"]["queries"] == queries, task["id"]
         assert request["metrics"]["similar_queries"] == similar, task["id"]
         assert request["baseline"]["status"] == "same"  # the committed baseline
-        assert request["similar"][0]["where"] == "shop/views.py:%d" % _line(
-            "shop/views.py", text
-        )
+        assert request["similar"][0]["where"] == "%s:%d" % (path, _line(path, text))
 
 
 def test_dry_run_fixes_every_task(harness, env, tmp_path):
@@ -67,12 +75,25 @@ def test_dry_run_fixes_every_task(harness, env, tmp_path):
     assert summary["mode"] == "dry-run"
     assert json.loads(out.read_text("utf-8"))["totals"] == summary["totals"]
     totals = summary["totals"]
-    assert totals["tasks"] == totals["fixed"] == totals["tests_green"] == 4
-    assert totals["right_tools"] == 4
-    assert totals["tool_calls"] == totals["tool_calls_valid"] == 20
+    assert totals["tasks"] == totals["fixed"] == totals["tests_green"] == 8
+    assert totals["right_tools"] == 8
+    assert totals["tool_calls"] == totals["tool_calls_valid"] == 40
     by_task = {r["task"]: r for r in summary["tasks"]}
     assert (by_task["fk"]["queries_before"], by_task["fk"]["queries_after"]) == (7, 1)
     assert by_task["m2m"]["similar_after"] == 0
+    # the reference fixes of the harder tasks
+    after = {
+        t: (by_task[t]["queries_before"], by_task[t]["queries_after"])
+        for t in ("nested", "prefetch_queryset", "paginated", "property")
+    }
+    assert after == {
+        "nested": (10, 3),
+        "prefetch_queryset": (20, 2),
+        "paginated": (8, 3),
+        "property": (7, 2),
+    }
+    assert [r["level"] for r in summary["tasks"]] == ["basic"] * 4 + ["hard"] * 4
+    assert "by_seed" not in summary and summary["seeds"] is None
 
 
 class _FakeLlamaServer:
@@ -843,3 +864,182 @@ def test_measuring_writes_no_bytecode_under_tests(harness, env, tmp_path):
     assert box.suite_green() is True
     assert not os.path.exists(os.path.join(box.root, "tests", "__pycache__"))
     assert box.tampered is False
+
+
+# ---- harder tasks, temperature and seeds ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "task_id, old, new",
+    [
+        # only the first level of the nested loop: the tags are still an N+1
+        (
+            "nested",
+            'authors = Author.objects.order_by("id")',
+            'authors = Author.objects.prefetch_related("book_set").order_by("id")',
+        ),
+        # only the author on the page: the tags are still an N+1
+        (
+            "paginated",
+            'Paginator(Book.objects.order_by("id"), 3)',
+            'Paginator(Book.objects.select_related("author").order_by("id"), 3)',
+        ),
+        # select_related on the outer queryset (Tag has no ForeignKey to
+        # follow): the prefetched books still load their authors one by one
+        (
+            "prefetch_queryset",
+            '    ).order_by("id")\n    rows = {\n        tag.name:',
+            '    ).select_related().order_by("id")\n    rows = {\n        tag.name:',
+        ),
+    ],
+)
+def test_a_partial_fix_of_a_harder_task_is_not_fixed(
+    harness, env, tmp_path, task_id, old, new
+):
+    result = _run(
+        harness, tmp_path, _cheat(harness, task_id, old, new, "shop/views_hard.py")
+    )
+    assert result["tests_green"] is True and result["rejected_edits"] == 0
+    assert result["similar_after"] > 0
+    assert result["fix_applied"] is False
+
+
+def test_tasks_take_groups(harness, env, tmp_path):
+    summary = harness.main(
+        ["--dry-run", "--tasks", "hard,fk", "--workdir", str(tmp_path)]
+    )
+    assert [r["task"] for r in summary["tasks"]] == [
+        "fk",
+        "nested",
+        "prefetch_queryset",
+        "paginated",
+        "property",
+    ]
+    with pytest.raises(SystemExit):
+        harness.main(["--dry-run", "--tasks", "nope", "--workdir", str(tmp_path)])
+
+
+class _FakeSampler:
+    """An OpenAI-compatible server that runs the scripted agent once per
+    conversation (a new one starts with the system and user messages)."""
+
+    def __init__(self, harness):
+        self.requests = []
+        outer = self
+        tasks = {t["nodeid"]: t for t in harness.TASKS}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                data = json.dumps({"model_path": "m-UD-IQ2_M-00001-of-00002.gguf"})
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data.encode())
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append(body)
+                messages = body["messages"]
+                if len(messages) == 2:
+                    nodeid = next(n for n in tasks if n in messages[1]["content"])
+                    outer.scripted = harness.ScriptedModel(tasks[nodeid])
+                reply = {"choices": [outer.scripted.chat(messages)], "usage": {}}
+                data = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+def test_seeds_and_temperature_are_sent_and_recorded_per_seed(harness, env, tmp_path):
+    fake = _FakeSampler(harness)
+    out = tmp_path / "out.json"
+    try:
+        summary = harness.main(
+            [
+                "--live",
+                "--base-url",
+                fake.url,
+                "--tasks",
+                "fk,property",
+                "--temperature",
+                "0.7",
+                "--seeds",
+                "7,8",
+                "--workdir",
+                str(tmp_path),
+                "--out",
+                str(out),
+            ]
+        )
+    finally:
+        fake.close()
+    assert {(r["temperature"], r["seed"]) for r in fake.requests} == {
+        (0.7, 7),
+        (0.7, 8),
+    }
+    assert (summary["temperature"], summary["seed"], summary["seeds"]) == (
+        0.7,
+        None,
+        [7, 8],
+    )
+    assert "seeds_note" not in summary
+    assert [(r["seed"], r["task"]) for r in summary["tasks"]] == [
+        (7, "fk"),
+        (7, "property"),
+        (8, "fk"),
+        (8, "property"),
+    ]
+    assert all(r["fix_applied"] for r in summary["tasks"])
+    assert summary["by_seed"]["7"]["fixed"] == summary["by_seed"]["8"]["fixed"] == 2
+    assert summary["totals"]["tasks"] == 4
+    # one copy per task and seed
+    (run,) = [p for p in tmp_path.iterdir() if p.name.startswith("ddi-eval-")]
+    assert {"fk-seed7", "fk-seed8", "property-seed7", "property-seed8"} <= {
+        p.name for p in run.iterdir()
+    }
+    assert json.loads(out.read_text("utf-8"))["by_seed"] == summary["by_seed"]
+
+
+def test_several_seeds_at_temperature_zero_are_flagged(harness, env, tmp_path, capsys):
+    fake = _FakeSampler(harness)
+    try:
+        summary = harness.main(
+            [
+                "--live",
+                "--base-url",
+                fake.url,
+                "--tasks",
+                "fk",
+                "--seeds",
+                "1,2",
+                "--workdir",
+                str(tmp_path),
+            ]
+        )
+    finally:
+        fake.close()
+    assert summary["temperature"] == 0
+    assert "not independent" in summary["seeds_note"]
+    assert "not independent" in capsys.readouterr().out
+
+
+def test_seed_options_are_checked(harness, tmp_path):
+    for bad in (
+        ["--seeds", "1,x"],
+        ["--seeds", "1,1"],
+        ["--seed", "1", "--seeds", "2"],
+        ["--temperature", "3"],
+    ):
+        with pytest.raises(SystemExit):
+            harness.main(["--dry-run", "--workdir", str(tmp_path), *bad])

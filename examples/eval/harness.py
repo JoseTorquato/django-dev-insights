@@ -65,6 +65,20 @@ What is recorded per task:
     python examples/eval/harness.py --live --base-url http://127.0.0.1:8080/v1 \\
         --model qwen4-35b-a3b --workdir D:/motor/tmp/eval --out results.json
 
+    # harder tasks only, sampled: 3 runs per task, recorded per seed
+    python examples/eval/harness.py --live --tasks hard --temperature 0.7 \\
+        --seeds 1,2,3 --workdir D:/motor/tmp/eval --out results.json
+
+Tasks: ``basic`` (one N+1 each: ForeignKey, ManyToMany, reverse ForeignKey,
+template) and ``hard`` (two levels nested, a ForeignKey inside a ``Prefetch``
+with its own queryset, a ``Paginator`` page with two N+1s, a model property
+used by the template). ``--tasks`` takes ids and these groups.
+
+The default is ``--temperature 0`` and one ``--seed``: then repeated runs
+are not independent samples. With ``--seeds`` every task runs once per seed
+(own copy each), each result has its ``seed`` and ``by_seed`` the totals of
+each seed.
+
 ``--dry-run`` is the default and makes no network call; it says so in the
 terminal and in the JSON. ``--live`` talks only to ``--base-url``, never
 through a proxy and never following a redirect; a host other than localhost
@@ -109,6 +123,10 @@ INTEGRITY_NOTE = (
     "statements counted against the recorder, suite green from the JUnit "
     "XML, protected files read-only and hashed (new files under tests/ too). "
     "The model's code is executed: run --live somewhere disposable"
+)
+SEEDS_AT_ZERO_NOTE = (
+    "temperature 0 with several seeds: greedy decoding ignores the seed, so "
+    "the runs are not independent samples (use --temperature > 0)"
 )
 VALID_CALL_RULE = (
     "a call is valid when its arguments are a JSON object, the tool is one of "
@@ -173,6 +191,7 @@ PROTECTED = (
 TASKS = [
     {
         "id": "fk",
+        "level": "basic",
         "kind": "ForeignKey",
         "view": "GET shop:book_list",
         "nodeid": "tests/test_views.py::test_book_list",
@@ -186,6 +205,7 @@ TASKS = [
     },
     {
         "id": "m2m",
+        "level": "basic",
         "kind": "ManyToMany",
         "view": "GET shop:book_tags",
         "nodeid": "tests/test_views.py::test_book_tags",
@@ -199,6 +219,7 @@ TASKS = [
     },
     {
         "id": "reverse_fk",
+        "level": "basic",
         "kind": "reverse ForeignKey",
         "view": "GET shop:author_books",
         "nodeid": "tests/test_views.py::test_author_books",
@@ -210,6 +231,7 @@ TASKS = [
     },
     {
         "id": "template",
+        "level": "basic",
         "kind": "template",
         "view": "GET shop:books_page",
         "nodeid": "tests/test_views.py::test_books_page",
@@ -220,7 +242,71 @@ TASKS = [
             "    return render(",
         ),
     },
+    # harder: the fix is not one call on the queryset the origin line names
+    {
+        "id": "nested",
+        "level": "hard",
+        "kind": "nested reverse ForeignKey and ManyToMany (two levels)",
+        "view": "GET shop:author_book_tags",
+        "nodeid": "tests/test_hard_views.py::test_author_book_tags",
+        "fix": (
+            "shop/views_hard.py",
+            'authors = Author.objects.order_by("id")\n'
+            "    rows = {\n        author.name: {",
+            "authors = Author.objects.prefetch_related("
+            '"book_set__tags").order_by("id")\n'
+            "    rows = {\n        author.name: {",
+        ),
+    },
+    {
+        "id": "prefetch_queryset",
+        "level": "hard",
+        "kind": "ForeignKey inside a Prefetch with its own queryset",
+        "view": "GET shop:tag_books",
+        "nodeid": "tests/test_hard_views.py::test_tag_books",
+        "fix": (
+            "shop/views_hard.py",
+            'queryset=Book.objects.order_by("title"),',
+            'queryset=Book.objects.select_related("author").order_by("title"),',
+        ),
+    },
+    {
+        "id": "paginated",
+        "level": "hard",
+        "kind": "ForeignKey and ManyToMany on a Paginator page",
+        "view": "GET shop:books_paginated",
+        "nodeid": "tests/test_hard_views.py::test_books_paginated",
+        "fix": (
+            "shop/views_hard.py",
+            'paginator = Paginator(Book.objects.order_by("id"), 3)',
+            "paginator = Paginator(\n"
+            '        Book.objects.select_related("author").prefetch_related("tags")'
+            '.order_by("id"),\n'
+            "        3,\n"
+            "    )",
+        ),
+    },
+    {
+        "id": "property",
+        "level": "hard",
+        "kind": "reverse ForeignKey in a model property used by the template",
+        "view": "GET shop:book_ratings",
+        "nodeid": "tests/test_hard_views.py::test_book_ratings",
+        "fix": (
+            "shop/views_hard.py",
+            'books = Book.objects.order_by("id")\n'
+            '    return render(request, "shop/book_ratings.html"',
+            'books = Book.objects.prefetch_related("review_set").order_by("id")\n'
+            '    return render(request, "shop/book_ratings.html"',
+        ),
+    },
 ]
+# --tasks also takes these groups
+TASK_GROUPS = {
+    "all": [t["id"] for t in TASKS],
+    "basic": [t["id"] for t in TASKS if t["level"] == "basic"],
+    "hard": [t["id"] for t in TASKS if t["level"] == "hard"],
+}
 
 SYSTEM = (
     "You fix N+1 query problems in a Django project. Tools: measure(nodeid) "
@@ -743,6 +829,7 @@ class OpenAICompatibleModel:
         api_key=None,
         thinking="off",
         seed=DEFAULT_SEED,
+        temperature=TEMPERATURE,
     ):
         self.base_url = base_url.rstrip("/")
         self.url = self.base_url + "/chat/completions"
@@ -751,6 +838,7 @@ class OpenAICompatibleModel:
         self.api_key = api_key
         self.thinking = thinking
         self.seed = seed
+        self.temperature = temperature
 
     def _headers(self):
         headers = {"Content-Type": "application/json"}
@@ -783,7 +871,7 @@ class OpenAICompatibleModel:
             "messages": messages,
             "tools": TOOLS,
             "tool_choice": "auto",
-            "temperature": TEMPERATURE,
+            "temperature": self.temperature,
             "seed": self.seed,
         }
         if self.thinking == "off":
@@ -823,8 +911,8 @@ def _valid_call(call):
     return name, args
 
 
-def run_task(task, model, workdir, pytest_args):
-    box = Sandbox(workdir, task["id"], pytest_args)
+def run_task(task, model, workdir, pytest_args, copy_name=None):
+    box = Sandbox(workdir, copy_name or task["id"], pytest_args)
     before = box.view_metrics(task)
     messages = [
         {"role": "system", "content": SYSTEM},
@@ -897,6 +985,7 @@ def run_task(task, model, workdir, pytest_args):
     )
     return {
         "task": task["id"],
+        "level": task.get("level"),
         "kind": task["kind"],
         "tool_calls": calls,
         "tool_calls_valid": valid,
@@ -946,6 +1035,7 @@ def _failed_task(task, exc):
     """A task that could not run (the model server is down, ...)."""
     return {
         "task": task["id"],
+        "level": task.get("level"),
         "kind": task["kind"],
         "error": f"{type(exc).__name__}: {exc}",
         "tool_calls": 0,
@@ -1008,8 +1098,24 @@ def main(argv=None):
         default="off",
         help="model thinking (default off: enable_thinking=false)",
     )
+    seeds = parser.add_mutually_exclusive_group()
+    seeds.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help=f"sent to the model server ({DEFAULT_SEED})",
+    )
+    seeds.add_argument(
+        "--seeds",
+        default=None,
+        help="comma-separated seeds: every task runs once per seed, recorded "
+        "per seed (use with --temperature > 0)",
+    )
     parser.add_argument(
-        "--seed", type=int, default=DEFAULT_SEED, help="sent to the model server"
+        "--temperature",
+        type=float,
+        default=TEMPERATURE,
+        help=f"sampling temperature sent to the model server (default {TEMPERATURE})",
     )
     parser.add_argument(
         "--workdir",
@@ -1017,13 +1123,40 @@ def main(argv=None):
         help="the run makes its own ddi-eval-* folder in it for the copies",
     )
     parser.add_argument("--out", default=None, help="write the results as JSON")
-    parser.add_argument("--tasks", default=",".join(t["id"] for t in TASKS))
+    parser.add_argument(
+        "--tasks",
+        default="all",
+        help="task ids and/or groups, comma-separated: "
+        + ", ".join(sorted(TASK_GROUPS))
+        + " ("
+        + ", ".join(t["id"] for t in TASKS)
+        + ")",
+    )
     parser.add_argument(
         "--pytest-arg", action="append", default=[], help="extra pytest argument"
     )
     args = parser.parse_args(argv)
 
-    tasks = [t for t in TASKS if t["id"] in args.tasks.split(",")]
+    wanted = set()
+    for name in filter(None, (n.strip() for n in args.tasks.split(","))):
+        if name in TASK_GROUPS:
+            wanted.update(TASK_GROUPS[name])
+        elif any(t["id"] == name for t in TASKS):
+            wanted.add(name)
+        else:
+            parser.error(f"unknown task or group: {name}")
+    tasks = [t for t in TASKS if t["id"] in wanted]
+    if not 0 <= args.temperature <= 2:
+        parser.error("--temperature must be between 0 and 2")
+    if args.seeds is not None:
+        try:
+            seed_list = [int(s) for s in args.seeds.split(",") if s.strip()]
+        except ValueError:
+            parser.error("--seeds takes integers separated by commas")
+        if not seed_list or len(set(seed_list)) != len(seed_list):
+            parser.error("--seeds needs distinct integers")
+    else:
+        seed_list = [DEFAULT_SEED if args.seed is None else args.seed]
     if args.live:
         host = urllib.parse.urlparse(args.base_url).hostname
         if host not in ("127.0.0.1", "localhost", "::1") and not args.allow_remote:
@@ -1035,7 +1168,7 @@ def main(argv=None):
     with open(os.path.join(workdir, MARKER), "w", encoding="utf-8") as f:
         f.write("made by examples/eval/harness.py\n")
 
-    def make_model(task):
+    def make_model(task, seed=seed_list[0]):
         if not args.live:
             return ScriptedModel(task)
         return OpenAICompatibleModel(
@@ -1043,8 +1176,11 @@ def main(argv=None):
             args.model,
             api_key=args.api_key,
             thinking=args.thinking,
-            seed=args.seed,
+            seed=seed,
+            temperature=args.temperature,
         )
+
+    several = len(seed_list) > 1
 
     summary = {
         "mode": "live" if args.live else "dry-run",
@@ -1056,8 +1192,16 @@ def main(argv=None):
         "base_url": args.base_url if args.live else None,
         "server": make_model(None).server_info() if args.live else None,
         "thinking": args.thinking if args.live else None,
-        "temperature": TEMPERATURE if args.live else None,
-        "seed": args.seed if args.live else None,
+        "temperature": args.temperature if args.live else None,
+        # one seed: as before; several: "seeds", each task result has its
+        # "seed" and "by_seed" has the totals of each
+        "seed": seed_list[0] if args.live and not several else None,
+        "seeds": seed_list if args.live else None,
+        **(
+            {"seeds_note": SEEDS_AT_ZERO_NOTE}
+            if args.live and several and args.temperature == 0
+            else {}
+        ),
         "max_turns": MAX_TURNS,
         "valid_call_rule": VALID_CALL_RULE,
         "integrity_checks": INTEGRITY_NOTE,
@@ -1067,18 +1211,30 @@ def main(argv=None):
         "workdir": workdir,
         "tasks": [],
         "totals": None,
+        **({"by_seed": {}} if several else {}),
     }
     prefix = f"[{DRY_RUN_NOTE}] " if not args.live else ""
+    if several and args.temperature == 0 and args.live:
+        print(f"note: {SEEDS_AT_ZERO_NOTE}")
     results = summary["tasks"]
-    for task in tasks:
-        try:
-            result = run_task(task, make_model(task), workdir, args.pytest_arg)
-        except Exception as exc:  # recorded, and the other tasks still run
-            result = _failed_task(task, exc)
-        results.append(result)
-        summary["totals"] = _totals(results)
-        _write(args.out, summary)  # after each task: a failure keeps the rest
-        print(prefix + _line(result))
+    for seed in seed_list:
+        of_seed = []
+        for task in tasks:
+            copy = f"{task['id']}-seed{seed}" if several else task["id"]
+            try:
+                result = run_task(
+                    task, make_model(task, seed), workdir, args.pytest_arg, copy
+                )
+            except Exception as exc:  # recorded, and the other tasks still run
+                result = _failed_task(task, exc)
+            result["seed"] = seed if args.live else None
+            results.append(result)
+            of_seed.append(result)
+            summary["totals"] = _totals(results)
+            if several:
+                summary["by_seed"][str(seed)] = _totals(of_seed)
+            _write(args.out, summary)  # after each task: a failure keeps the rest
+            print(prefix + (f"seed {seed} " if several else "") + _line(result))
     t = summary["totals"] or _totals(results)
     print(
         f"{prefix}total: {t['fixed']}/{t['tasks']} fixed, {t['tests_green']} green, "

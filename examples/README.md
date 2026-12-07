@@ -11,11 +11,22 @@ A small Django project (SQLite in memory, no migrations, no pytest-django) whose
 | `GET shop:author_books` | `tests/test_views.py::test_author_books` | reverse ForeignKey (`author.book_set`) | 4 (3) | `prefetch_related("book_set")` → 2 |
 | `GET shop:books_page` | `tests/test_views.py::test_books_page` | template (`{{ book.author.name }}`) | 7 (6) | `select_related("author")` in the view → 1 |
 
+And four harder ones (`shop/views_hard.py`, tests in `tests/test_hard_views.py`), where the fix is not one call on the queryset that the origin line names:
+
+| View | Test | N+1 | Queries (similar) | Reference fix |
+|---|---|---|---|---|
+| `GET shop:author_book_tags` | `test_author_book_tags` | two levels nested: `author.book_set`, then `book.tags` | 10 (9) | `prefetch_related("book_set__tags")` → 3 |
+| `GET shop:tag_books` | `test_tag_books` | `book.author` on books loaded by a `Prefetch` with its own queryset (`to_attr`); no suggestion is given for it | 20 (18) | `select_related("author")` on the `Prefetch` queryset → 2 |
+| `GET shop:books_paginated` | `test_books_paginated` | `book.author` and `book.tags` on a `Paginator` page (`?page=2`) | 8 (6) | `select_related("author").prefetch_related("tags")` on the queryset given to the `Paginator` → 3 |
+| `GET shop:book_ratings` | `test_book_ratings` | the model property `Book.average_stars` (`self.review_set.all()`) used by the template: the origin is in `shop/models.py` | 7 (6) | `prefetch_related("review_set")` in the view → 2 |
+
+A partial fix (only the first level of the nested loop, only the author of the page) leaves similar queries, so it is not `fix_applied`.
+
 `dev_insights_baseline.json` holds these numbers (with the N+1s), so the tests pass as they are, and a fix shows as "better".
 
 ```bash
 cd examples/n_plus_one_shop
-pytest                                                  # 4 passed
+pytest                                                  # 8 passed
 pytest tests/test_views.py::test_book_list --dev-insights-report=report.json
 django-dev-insights-mcp --project-root .                # the MCP server, for an agent
 ```
@@ -38,7 +49,15 @@ python examples/eval/harness.py --dry-run --workdir <dir> --out results.json
 # a real model (llama.cpp's llama-server by default)
 python examples/eval/harness.py --live --base-url http://127.0.0.1:8080/v1 \
     --model <name> --workdir <dir> --out results.json
+
+# only the harder tasks, sampled: each task once per seed
+python examples/eval/harness.py --live --tasks hard --temperature 0.7 \
+    --seeds 1,2,3 --model <name> --workdir <dir> --out results.json
 ```
+
+`--tasks` takes task ids (`fk`, `m2m`, `reverse_fk`, `template`, `nested`, `prefetch_queryset`, `paginated`, `property`) and the groups `basic`, `hard` and `all` (the default). Each result has its `level`.
+
+**Repetitions.** The default is `--temperature 0` with one `--seed`: repeated runs then decode the same way and are not independent samples. For repetitions that are, use `--temperature` above 0 with `--seeds 1,2,3`: every task runs once per seed, in its own copy (`<task>-seed<N>`); each result has its `seed`, `by_seed` has the totals of each seed and `totals` those of all runs. Several seeds at temperature 0 are allowed but flagged (`seeds_note` in the JSON and a line in the terminal).
 
 `--dry-run` is the default; it prints `[DRY-RUN: fixed script, not a model]` on every line and writes the same `note` in the JSON. `--live` only talks to `--base-url`, never through `HTTP_PROXY` and never following a redirect (a 3xx is an error, so the key cannot go to another host); a host other than localhost needs `--allow-remote`, and without `EVAL_API_KEY` no `Authorization` header is sent.
 
@@ -52,4 +71,4 @@ What the model can do with the files. These are **integrity checks of the metric
 
 Each run makes its own folder under `--workdir` (`ddi-eval-*`, with a `.eval-workdir` marker), and a copy is only ever deleted if it has that marker: a folder of yours is never removed.
 
-The JSON records what makes a run reproducible: `temperature` (0), `seed` (`--seed`, default 42, sent to the server), the model file, quantization and llama.cpp build from llama-server's `GET /props` (`server`), `max_turns`, `valid_call_rule`, the repository commit, Python and Django versions and the start time. It is written after every task: if the server fails, the task gets an `error` and the tasks already done are kept. `--thinking off` (the default) sends `enable_thinking=false`: with thinking on, long tasks can spend the whole budget thinking and never answer; the choice is recorded in the results. The file tools refuse absolute, drive and UNC paths before touching the disk. `--tasks fk,m2m` runs a subset, `--pytest-arg` adds pytest arguments, and `EVAL_API_KEY` sets a bearer token if the server wants one.
+The JSON records what makes a run reproducible: `temperature` (`--temperature`, default 0), `seed` (`--seed`, default 42, sent to the server; or `seeds` with `--seeds`), the model file, quantization and llama.cpp build from llama-server's `GET /props` (`server`), `max_turns`, `valid_call_rule`, the repository commit, Python and Django versions and the start time. It is written after every task: if the server fails, the task gets an `error` and the tasks already done are kept. `--thinking off` (the default) sends `enable_thinking=false`: with thinking on, long tasks can spend the whole budget thinking and never answer; the choice is recorded in the results. The file tools refuse absolute, drive and UNC paths before touching the disk. `--tasks fk,m2m` runs a subset, `--pytest-arg` adds pytest arguments, and `EVAL_API_KEY` sets a bearer token if the server wants one.

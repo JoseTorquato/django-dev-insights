@@ -1,9 +1,13 @@
 {
   "version": 1,
   "views": {
+    "GET shop:author_book_tags": {"queries": 10, "similar_queries": 9, "templates": 0},
     "GET shop:author_books": {"queries": 4, "similar_queries": 3, "templates": 0},
     "GET shop:book_list": {"queries": 7, "similar_queries": 6, "templates": 0},
+    "GET shop:book_ratings": {"queries": 7, "similar_queries": 6, "templates": 1},
     "GET shop:book_tags": {"queries": 7, "similar_queries": 6, "templates": 0},
-    "GET shop:books_page": {"queries": 7, "similar_queries": 6, "templates": 1}
+    "GET shop:books_page": {"queries": 7, "similar_queries": 6, "templates": 1},
+    "GET shop:books_paginated": {"queries": 8, "similar_queries": 6, "templates": 0},
+    "GET shop:tag_books": {"queries": 20, "similar_queries": 18, "templates": 0}
   }
 }
