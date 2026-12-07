@@ -61,6 +61,17 @@ class TestFormatTraceback:
         result = format_traceback([])
         assert result == ""
 
+    def test_windows_paths_are_shown_with_slashes(self):
+        from dev_insights.trace import format_origin, format_traceback
+
+        frames = [("shop\\views.py", 12, "book_list", "for b in books:")]
+        assert (
+            format_traceback(frames)
+            == "shop/views.py:12 in book_list -> for b in books:"
+        )
+        origin = {"file": "shop\\views.py", "line": 12, "func": "book_list"}
+        assert format_origin(origin) == "shop/views.py:12 in book_list"
+
 
 class TestIsProjectFrame:
     def test_venv_frame_is_not_project(self):

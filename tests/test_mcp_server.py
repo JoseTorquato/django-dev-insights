@@ -123,6 +123,51 @@ def test_measure_a_test_that_fails_before_calling_a_view(project):
     assert "Mark it with" not in str(exc.value)
 
 
+def test_measure_without_pytest_django_says_so_first(project):
+    # the project runs with -p no:django: pytest-django's `client` is missing
+    with open(os.path.join(project.root, "test_client.py"), "w") as f:
+        f.write(
+            "import pytest\n\n\n@pytest.mark.dev_insights\n"
+            "def test_with_client(client):\n    client.get('/books/')\n"
+        )
+    with pytest.raises(ToolError) as exc:
+        project.measure("test_client.py::test_with_client")
+    message = str(exc.value)
+    assert message.startswith("Django is not configured for pytest")
+    assert "pip install pytest-django" in message
+    assert "DJANGO_SETTINGS_MODULE" in message
+    assert "fixture 'client' not found" in message  # the output tail follows
+
+
+def test_measure_without_pytest_says_so_first(project, monkeypatch):
+    from dev_insights import mcp_server
+
+    output = f"{project.python}: No module named pytest\n"
+    monkeypatch.setattr(mcp_server, "_run", lambda cmd, cwd, timeout: (1, output))
+    with pytest.raises(ToolError) as exc:
+        project.measure("test_shop.py::test_books")
+    message = str(exc.value)
+    assert message.startswith("pytest is not installed in the Python that runs")
+    assert "pip install pytest pytest-django" in message
+    assert "--python" in message
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "E   django.core.exceptions.ImproperlyConfigured: Requested setting "
+        "DATABASES, but settings are not configured.",
+        "E   django.core.exceptions.AppRegistryNotReady: Apps aren't loaded yet.",
+    ],
+)
+def test_measure_with_django_not_configured_says_so_first(project, monkeypatch, output):
+    from dev_insights import mcp_server
+
+    monkeypatch.setattr(mcp_server, "_run", lambda cmd, cwd, timeout: (1, output))
+    with pytest.raises(ToolError, match="^Django is not configured for pytest"):
+        project.measure("test_shop.py::test_books")
+
+
 def test_measurements_are_pruned(project):
     project.keep = 2
     ids = [
@@ -306,6 +351,28 @@ def test_mcp_server_exposes_the_three_tools_and_flags_errors(tmp_path):
     # tool errors per the MCP spec: isError true, the message as text
     assert bad_id[0] is True and "invalid measurement id" in bad_id[1]
     assert bad_nodeid[0] is True and "not a pytest option" in bad_nodeid[1]
+
+
+def test_mcp_server_reports_the_package_version(tmp_path):
+    pytest.importorskip("mcp")
+    import dev_insights
+
+    server = build_server(Workbench(tmp_path))
+    try:  # mcp 2.x: what a client receives in the initialize result
+        from mcp.client.client import Client
+    except ImportError:  # mcp 1.x: the options its initialize result is built from
+        options = server._mcp_server.create_initialization_options()
+        name, version = options.server_name, options.server_version
+    else:
+
+        async def info():
+            async with Client(server) as client:
+                return client.server_info
+
+        server_info = asyncio.run(info())
+        name, version = server_info.name, server_info.version
+    assert name == "django-dev-insights"
+    assert version == dev_insights.__version__
 
 
 def test_heavy_requests_never_keeps_the_log_open(tmp_path):

@@ -60,7 +60,7 @@ class TestExcludePaths:
             return "ok"
 
         mw = DevInsightsMiddleware(get_response)
-        mw.collectors = []
+        mw.collector_classes = []
 
         result = mw(Req("/static/css/style.css"))
         assert result == "ok"
@@ -75,18 +75,21 @@ class TestExcludePaths:
             return "ok"
 
         mw = DevInsightsMiddleware(get_response)
-        mw.collectors = [
-            _make_fake_collector(
-                "DBCollector",
-                {
-                    "query_count": 1,
-                    "total_db_time_ms": 1.0,
-                    "duplicate_sqls": [],
-                    "duplicate_query_count": 0,
-                    "slow_queries": [],
-                    "slow_query_count": 0,
-                },
-            ),
+        mw.collector_classes = [
+            (lambda c=c: c)
+            for c in [
+                _make_fake_collector(
+                    "DBCollector",
+                    {
+                        "query_count": 1,
+                        "total_db_time_ms": 1.0,
+                        "duplicate_sqls": [],
+                        "duplicate_query_count": 0,
+                        "slow_queries": [],
+                        "slow_query_count": 0,
+                    },
+                ),
+            ]
         ]
 
         mw(Req("/api/users/"))
@@ -101,7 +104,7 @@ class TestExcludePaths:
             return "ok"
 
         mw = DevInsightsMiddleware(get_response)
-        mw.collectors = []
+        mw.collector_classes = []
         mw(Req("/anything/"))
         captured = capsys.readouterr()
         assert "[DevInsights]" in captured.out
@@ -133,18 +136,21 @@ class TestTextOutputComplete:
             return "ok"
 
         mw = DevInsightsMiddleware(get_response)
-        mw.collectors = [
-            _make_fake_collector(
-                "DBCollector",
-                {
-                    "query_count": 5,
-                    "total_db_time_ms": 10.0,
-                    "duplicate_sqls": [{"sql": "SELECT * FROM t", "count": 3}],
-                    "duplicate_query_count": 3,
-                    "slow_queries": [],
-                    "slow_query_count": 0,
-                },
-            ),
+        mw.collector_classes = [
+            (lambda c=c: c)
+            for c in [
+                _make_fake_collector(
+                    "DBCollector",
+                    {
+                        "query_count": 5,
+                        "total_db_time_ms": 10.0,
+                        "duplicate_sqls": [{"sql": "SELECT * FROM t", "count": 3}],
+                        "duplicate_query_count": 3,
+                        "slow_queries": [],
+                        "slow_query_count": 0,
+                    },
+                ),
+            ]
         ]
 
         mw(Req("/api/"))
@@ -160,18 +166,21 @@ class TestTextOutputComplete:
             return "ok"
 
         mw = DevInsightsMiddleware(get_response)
-        mw.collectors = [
-            _make_fake_collector(
-                "DBCollector",
-                {
-                    "query_count": 1,
-                    "total_db_time_ms": 200.0,
-                    "duplicate_sqls": [],
-                    "duplicate_query_count": 0,
-                    "slow_queries": [{"sql": "SELECT heavy", "time_ms": 200.0}],
-                    "slow_query_count": 1,
-                },
-            ),
+        mw.collector_classes = [
+            (lambda c=c: c)
+            for c in [
+                _make_fake_collector(
+                    "DBCollector",
+                    {
+                        "query_count": 1,
+                        "total_db_time_ms": 200.0,
+                        "duplicate_sqls": [],
+                        "duplicate_query_count": 0,
+                        "slow_queries": [{"sql": "SELECT heavy", "time_ms": 200.0}],
+                        "slow_query_count": 1,
+                    },
+                ),
+            ]
         ]
 
         mw(Req("/api/"))

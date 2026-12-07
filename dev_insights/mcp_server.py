@@ -30,6 +30,7 @@ that directory out of version control.
 """
 
 import argparse
+import inspect
 import json
 import os
 import re
@@ -253,7 +254,8 @@ class Workbench:
         if not (report and report.get("tests")):
             if os.path.exists(report_path):
                 os.remove(report_path)
-            raise ToolError(_no_measurement_message(nodeid, returncode, tail))
+            problem = _setup_problem(output, self.python)
+            raise ToolError(_no_measurement_message(nodeid, returncode, tail, problem))
         meta = {
             "id": measurement_id,
             "nodeid": nodeid,
@@ -449,8 +451,44 @@ def _check_data_dir(base, root):
         raise ToolError("--data-dir cannot be above the project root")
 
 
-def _no_measurement_message(nodeid, returncode, tail):
+_NO_PYTEST = ("No module named pytest",)
+_NO_DJANGO_SETUP = (
+    "settings are not configured",
+    "Apps aren't loaded yet",
+    "fixture 'client' not found",
+    "fixture 'rf' not found",
+    "fixture 'db' not found",
+)
+
+
+def _setup_problem(output, python):
+    """A missing tool in the environment that runs the tests, said first and
+    with the fix: otherwise the agent reads it as a bug in the project."""
+    if any(marker in output for marker in _NO_PYTEST):
+        return (
+            f"pytest is not installed in the Python that runs the tests "
+            f"({python}). Install it there (pip install pytest pytest-django), "
+            "or start the server with --python pointing at the project's "
+            "interpreter."
+        )
+    if any(marker in output for marker in _NO_DJANGO_SETUP):
+        return (
+            "Django is not configured for pytest in the Python that runs the "
+            f"tests ({python}). Install pytest-django there (pip install "
+            "pytest-django) and set DJANGO_SETTINGS_MODULE (in pytest.ini or "
+            "in the environment of the MCP client), or configure Django in a "
+            "conftest.py."
+        )
+    return None
+
+
+def _no_measurement_message(nodeid, returncode, tail, problem=None):
     """Why nothing was measured, so the agent fixes the right thing."""
+    if problem:
+        return (
+            f"{problem}\nNothing was measured (pytest exit code {returncode}). "
+            f"Output:\n{tail}"
+        )
     if returncode in _NO_MATCH:
         return (
             f"No test matches this node id: {nodeid} (pytest exit code "
@@ -549,6 +587,11 @@ def build_server(bench):
             'The MCP server needs the extra: pip install "django-dev-insights[mcp]"'
         ) from exc
 
+    from . import __version__
+
+    # serverInfo.version is this package's version, not the SDK's (mcp 1.x
+    # has no version argument and falls back to its own version)
+    takes_version = "version" in inspect.signature(server_class).parameters
     server = server_class(
         "django-dev-insights",
         instructions=(
@@ -558,7 +601,10 @@ def build_server(bench):
             "prefetch_related. Fix the code, call measure again, then compare "
             "the two measurement ids to prove the gain."
         ),
+        **({"version": __version__} if takes_version else {}),
     )
+    if not takes_version and hasattr(server, "_mcp_server"):
+        server._mcp_server.version = __version__
 
     def run(fn, *args):
         try:

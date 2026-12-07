@@ -9,6 +9,7 @@ It fails (exit 1) unless:
 
 1. ``dev_insights`` is imported from that environment, not from a source tree;
 2. the installed version is the expected one, and ``__version__`` agrees;
+   the wheel installs only the ``dev_insights`` package;
 3. the ``pytest11`` entry point ``dev_insights`` is registered and points to
    ``dev_insights.pytest_plugin``;
 4. the plugin works through that entry point (no ``-p``): a minimal Django
@@ -26,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-from importlib.metadata import entry_points, version
+from importlib.metadata import distribution, entry_points, version
 
 CONFTEST = """
 import django
@@ -78,6 +79,35 @@ def check_import(expected_version, source_tree):
     if dev_insights.__version__ != installed:
         fail(f"__version__ {dev_insights.__version__} != metadata {installed}")
     print(f"ok: dev_insights {installed} from {location}")
+
+
+def top_level_names(dist):
+    """``(names, source)``: the top-level names the wheel installs, from
+    ``top_level.txt``, or from ``RECORD`` when the build did not write it
+    (``top_level.txt`` is a setuptools file, not part of the wheel spec)."""
+    top = dist.read_text("top_level.txt")
+    if top is not None:
+        return sorted(set(top.split())), "top_level.txt"
+    names = set()
+    for path in dist.files or []:
+        first = path.parts[0] if path.parts else ""
+        # the metadata folders and the console scripts (../../bin/...)
+        if (
+            not first
+            or first.startswith("..")
+            or first == "__pycache__"
+            or first.endswith((".dist-info", ".data"))
+        ):
+            continue
+        names.add(first[:-3] if first.endswith(".py") else first)
+    return sorted(names), "RECORD"
+
+
+def check_top_level():
+    names, source = top_level_names(distribution("django-dev-insights"))
+    if names != ["dev_insights"]:
+        fail(f"the wheel installs top-level packages {names}, not only dev_insights")
+    print(f"ok: only dev_insights is installed ({source})")
 
 
 def check_entry_point():
@@ -143,6 +173,7 @@ def main():
     )
     args = parser.parse_args()
     check_import(args.expected_version, args.source_tree)
+    check_top_level()
     check_entry_point()
     check_plugin()
     print("package OK")
