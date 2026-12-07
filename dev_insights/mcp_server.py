@@ -117,6 +117,9 @@ class Workbench:
 
     @staticmethod
     def _read_jsonl(path):
+        """Open, read and close on every call: never keep the log open (no
+        tail). On Windows an open handle stops the middleware from rotating
+        the file, and it would grow without limit."""
         if not os.path.exists(path):
             return []
         records = []

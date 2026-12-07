@@ -225,3 +225,18 @@ def test_mcp_server_exposes_the_three_tools(tmp_path):
     assert tools == {"heavy_requests", "measure", "compare"}
     assert "/b/" in json.dumps(heavy, default=str)
     assert "invalid measurement id" in json.dumps(error, default=str)
+
+
+def test_heavy_requests_never_keeps_the_log_open(tmp_path):
+    """On Windows a file cannot be renamed while open: if heavy_requests kept
+    a handle, the middleware could not rotate the log."""
+    from dev_insights.report import RequestLog
+
+    log = RequestLog(tmp_path / "requests.jsonl", max_bytes=200)
+    bench = Workbench(tmp_path, log_file="requests.jsonl")
+    for i in range(20):
+        log.write({"path": f"/{i}/", "queries": i, "pad": "x" * 40})
+        bench.heavy_requests(limit=1)
+    # rotation happened between reads: the current file stayed under the limit
+    assert os.path.getsize(tmp_path / "requests.jsonl") <= 200
+    os.replace(tmp_path / "requests.jsonl", tmp_path / "moved.jsonl")
