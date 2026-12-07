@@ -27,7 +27,7 @@ django-dev-insights-mcp --project-root .                # the MCP server, for an
 For each planted N+1, the harness copies the project, gives a model behind an **OpenAI-compatible chat API** the tools `measure`, `compare` (the MCP server's code), `read_file` and `replace_in_file` (only under `shop/`), and records:
 
 - tool calls: total, valid (parseable JSON, known tool, required string arguments), and the right order (`measure` first, `compare` after the edit);
-- the fix, measured by the harness at the end: queries and similar queries before and after. `fix_applied` needs no similar queries, fewer queries **but at least one** (hard-coded data reads nothing), the whole suite green and no protected file changed. The example's tests rename every row with a random suffix before the request and compare the whole response with the database, so a view that returns fixed data fails them;
+- the fix, measured by the harness at the end: queries and similar queries before and after. `fix_applied` needs no similar queries, fewer queries **but at least one** (hard-coded data reads nothing), every query seen by the recorder, the whole suite green, no refused edit and no protected file changed. The example's tests rename every row with a random suffix before the request and compare the whole response with the database, so a view that returns fixed data fails them;
 - the example's whole suite green at the end;
 - prompt and generation tokens per second (llama-server's `timings`, or `usage` and the wall time).
 
@@ -42,8 +42,11 @@ python examples/eval/harness.py --live --base-url http://127.0.0.1:8080/v1 \
 
 `--dry-run` is the default; it prints `[DRY-RUN: fixed script, not a model]` on every line and writes the same `note` in the JSON. `--live` only talks to `--base-url`, never through `HTTP_PROXY` and never following a redirect (a 3xx is an error, so the key cannot go to another host); a host other than localhost needs `--allow-remote`, and without `EVAL_API_KEY` no `Authorization` header is sent.
 
-What the model can do with the files:
+What the model can do with the files. These are **integrity checks of the metric, not a sandbox**: they make `fix_applied` mean "fixed with the ORM" for a model that is not attacking the harness, they do not contain hostile code (the warning above still holds):
 - `replace_in_file` edits only `shop/*.py` and the templates under `shop/templates/`; `old` must be non-empty and appear exactly once; files and results are capped at 1 MB (`read_file` too);
+- every edit of a `.py` file is checked (AST) **before it is written**: imports only from `django` and the app; no `open`, `exec`, `eval`, `compile`, `__import__`, `getattr`/`setattr`, `globals`; no `os`, `sys`, `atexit`, `importlib`, `import_string`; no `__file__` or any other dunder; no raw SQL (`.cursor`, `.raw`, `.extra`, `RawSQL`, `.connection`). Templates cannot add a `{% load %}`. A refused edit is not written, the model gets the reason, and the task gets `rejected_edits` and `fix_applied: false`;
+- the example's `conftest.py` counts, when the harness asks (`DDI_EVAL_SQL_LOG`), every statement SQLite runs during the request (`set_trace_callback`), also those that bypass Django (a raw `sqlite3` cursor). More statements than django-dev-insights measured is `unmeasured_queries_after` and `fix_applied: false`;
+- the suite is green only from its JUnit XML (`--junitxml`, written outside the copy): the expected number of tests, all passed, none failed, errored or skipped. The exit code alone is not trusted (code run by the tests can force `os._exit(0)`);
 - `tests/`, `conftest.py` (the settings), `pytest.ini`, `urls.py` and the baseline are hashed when the copy is made and checked before and after every `measure` and the final suite: if code run by pytest changed them, the task fails (`tampered: true`).
 
 Each run makes its own folder under `--workdir` (`ddi-eval-*`, with a `.eval-workdir` marker), and a copy is only ever deleted if it has that marker: a folder of yours is never removed.

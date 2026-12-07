@@ -13,10 +13,28 @@ llama-server by default) gets these tools:
 run pytest on the copy, so whatever the model put in ``shop/`` runs with your
 rights, your disk and your network. The file tools limit where it writes, not
 what that code does. Run ``--live`` in a throwaway account, VM or container,
-and only with a local model you trust. The tests, ``conftest.py``,
-``pytest.ini``, ``urls.py`` and the baseline are hashed: if they change during
-a task (code run by pytest can rewrite them), the task fails
-(``tampered=True``).
+and only with a local model you trust.
+
+What follows are **integrity checks of the metric, not a sandbox**: they
+make ``fix_applied`` mean "fixed with the ORM" for a model that is not
+trying to break out, they do not contain hostile code.
+
+- every edit of a ``.py`` file is checked (AST) before it is written:
+  imports only from ``django`` and the app, no ``open`` / ``exec`` /
+  ``eval`` / ``__import__`` / ``getattr``..., no ``os`` / ``sys`` /
+  ``atexit`` / ``importlib``, no ``__file__`` or other dunder, no raw SQL
+  (``cursor``, ``raw``, ``extra``, ``RawSQL``, ``.connection``); templates
+  cannot add a ``{% load %}``. A refused edit is not written and the task
+  gets ``rejected_edits`` and ``fix_applied=False``;
+- the example's ``conftest.py`` counts every statement SQLite runs during
+  the request (``set_trace_callback``), also those that bypass Django; more
+  than django-dev-insights measured means unmeasured queries
+  (``unmeasured_queries_after``) and ``fix_applied=False``;
+- the suite is green only from its JUnit XML: every expected test there,
+  all passed (not from the exit code);
+- the tests, ``conftest.py``, ``pytest.ini``, ``urls.py`` and the baseline
+  are hashed before and after every run: if they changed, the task fails
+  (``tampered=True``).
 
 What is recorded per task:
 
@@ -75,6 +93,13 @@ MAX_TURNS = 16
 MAX_FILE_BYTES = 1024 * 1024
 MARKER = ".eval-workdir"
 DRY_RUN_NOTE = "DRY-RUN: fixed script, not a model"
+INTEGRITY_NOTE = (
+    "integrity checks of the metric, not a sandbox: AST check of every edit "
+    "(imports only from django and the app, no open/exec/eval/os/sys/atexit/"
+    "importlib/__file__/raw SQL), SQLite statements counted against the "
+    "recorder, suite green from the JUnit XML, protected files hashed. The "
+    "model's code is executed: run --live somewhere disposable"
+)
 VALID_CALL_RULE = (
     "a call is valid when its arguments are a JSON object, the tool is one of "
     "measure/compare/read_file/replace_in_file, and every required argument "
@@ -82,6 +107,18 @@ VALID_CALL_RULE = (
 )
 # what the model may edit: Python files and templates of the app
 EDITABLE = re.compile(r"^shop/(?:[^/]+\.py|templates/.+\.html)$")
+# the integrity check of the edits (AST): what an ORM fix never needs
+_ALLOWED_IMPORT = re.compile(r"^(?:django|shop)(?:\.|$)")
+_FORBIDDEN_NAMES = frozenset(
+    "open exec eval compile __import__ getattr setattr delattr globals locals "
+    "vars breakpoint input memoryview os sys atexit importlib import_module "
+    "import_string builtins subprocess RawSQL connections".split()
+)
+_FORBIDDEN_ATTRS = frozenset(
+    "cursor raw extra connection connections set_trace_callback _exit system "
+    "popen".split()
+)
+_LOAD_TAG = re.compile(r"{%\s*load\b[^%]*%}")
 # never edited, and hashed before each measure
 PROTECTED = (
     "tests",
@@ -242,8 +279,14 @@ class Sandbox:
             f.write("a copy made by examples/eval/harness.py\n")
         self.bench = Workbench(self.root, pytest_args=pytest_args, timeout=120)
         self.edits = 0
+        self.rejected_edits = 0
         self.tampered = False
         self._protected = self._hash_protected()
+        self.expected_tests = _count_tests(os.path.join(self.root, "tests"))
+        # outside the copy: the code of the model has no reason to touch them
+        parent = os.path.dirname(self.root)
+        self._sql_log = os.path.join(parent, f".{task_id}-sql.json")
+        self._junit = os.path.join(parent, f".{task_id}-junit.xml")
 
     def _hash_protected(self):
         digest = hashlib.sha256()
@@ -332,6 +375,13 @@ class Sandbox:
                 text = text.replace(args["old"], args["new"])
                 if len(text.encode("utf-8")) > MAX_FILE_BYTES:
                     return {"error": f"the file would exceed {MAX_FILE_BYTES} bytes"}
+                problems = _edit_problems(path, text, self._read(path))
+                if problems:
+                    self.rejected_edits += 1
+                    return {
+                        "error": "edit refused (integrity check of the "
+                        "measurement; fix the N+1 with the ORM): " + "; ".join(problems)
+                    }
                 with open(path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(text)
                 self.edits += 1
@@ -341,19 +391,56 @@ class Sandbox:
             return {"error": str(exc)}
 
     def view_metrics(self, task):
-        result = self.measure(task["nodeid"])
-        for request in result["requests"]:
-            if request["view"] == task["view"]:
-                return request["metrics"]
-        return None
+        """The view's metrics measured by django-dev-insights, plus
+        ``sqlite_statements``: what SQLite itself ran during the request
+        (None if it could not be read)."""
+        if os.path.exists(self._sql_log):
+            os.remove(self._sql_log)
+        previous = os.environ.get("DDI_EVAL_SQL_LOG")
+        os.environ["DDI_EVAL_SQL_LOG"] = self._sql_log
+        try:
+            result = self.measure(task["nodeid"])
+        finally:
+            if previous is None:
+                os.environ.pop("DDI_EVAL_SQL_LOG", None)
+            else:
+                os.environ["DDI_EVAL_SQL_LOG"] = previous
+        metrics = next(
+            (r["metrics"] for r in result["requests"] if r["view"] == task["view"]),
+            None,
+        )
+        if metrics is None:
+            return None
+        metrics = dict(metrics)
+        metrics["sqlite_statements"] = None
+        try:
+            with open(self._sql_log, encoding="utf-8") as f:
+                counts = json.load(f).get(task["nodeid"])
+            if isinstance(counts, list) and len(counts) == 1:
+                metrics["sqlite_statements"] = int(counts[0])
+        except (OSError, ValueError, TypeError):
+            pass
+        return metrics
 
     def suite_green(self):
+        """Green from the JUnit XML: the expected number of tests, all
+        passed. Not from the exit code, which code run by the tests can
+        force (``os._exit(0)``)."""
         try:
             self.check_protected()
         except ValueError:
             return False
+        if os.path.exists(self._junit):
+            os.remove(self._junit)
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", *self.bench.pytest_args],
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                f"--junitxml={self._junit}",
+                *self.bench.pytest_args,
+            ],
             cwd=self.root,
             capture_output=True,
             text=True,
@@ -363,7 +450,79 @@ class Sandbox:
             self.check_protected()
         except ValueError:
             return False
-        return proc.returncode == 0
+        return proc.returncode == 0 and _junit_all_passed(
+            self._junit, self.expected_tests
+        )
+
+
+def _count_tests(folder):
+    """``def test_*`` functions in the test files, read before any edit."""
+    import ast
+
+    found = 0
+    for name in sorted(os.listdir(folder)):
+        if name.startswith("test_") and name.endswith(".py"):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            found += sum(
+                isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+                for node in tree.body
+            )
+    return found
+
+
+def _junit_all_passed(path, expected):
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return False
+    cases = list(root.iter("testcase"))
+    if len(cases) != expected or expected == 0:
+        return False
+    return all(
+        case.find(tag) is None
+        for case in cases
+        for tag in ("failure", "error", "skipped")
+    )
+
+
+def _edit_problems(path, text, before):
+    """Why an edited file is refused (empty list: accepted)."""
+    if path.endswith(".html"):
+        new_loads = set(_LOAD_TAG.findall(text)) - set(_LOAD_TAG.findall(before))
+        return [f"new template tag library: {tag}" for tag in sorted(new_loads)]
+    import ast
+
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        return [f"syntax error: {exc.msg} (line {exc.lineno})"]
+    problems = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules = [] if node.level else [node.module or ""]
+        else:
+            modules = []
+        for module in modules:
+            if not _ALLOWED_IMPORT.match(module):
+                problems.append(f"import of {module} (only django and the app)")
+        if isinstance(node, ast.Name) and (
+            node.id in _FORBIDDEN_NAMES or node.id.startswith("__")
+        ):
+            problems.append(f"name {node.id}")
+        if isinstance(node, ast.Attribute) and (
+            node.attr in _FORBIDDEN_ATTRS or node.attr.startswith("__")
+        ):
+            problems.append(f"attribute .{node.attr}")
+        if isinstance(node, ast.alias) and (
+            node.name in _FORBIDDEN_NAMES or (node.asname or "") in _FORBIDDEN_NAMES
+        ):
+            problems.append(f"import of name {node.name}")
+    return sorted(set(problems))
 
 
 # ---- models ------------------------------------------------------------------------
@@ -578,7 +737,15 @@ def run_task(task, model, workdir, pytest_args):
         and "compare" in names[edited_at:]
     )
     tests_green = box.suite_green()
-    fixed = _fixed(before, after, tests_green, box.tampered)
+    unmeasured = _unmeasured(after)
+    fixed = _fixed(
+        before,
+        after,
+        tests_green,
+        box.tampered,
+        rejected_edits=box.rejected_edits,
+        unmeasured=unmeasured,
+    )
     return {
         "task": task["id"],
         "kind": task["kind"],
@@ -593,18 +760,32 @@ def run_task(task, model, workdir, pytest_args):
         "similar_after": after and after["similar_queries"],
         "tests_green": tests_green,
         "tampered": box.tampered,
+        "rejected_edits": box.rejected_edits,
+        "sqlite_statements_after": after and after.get("sqlite_statements"),
+        "unmeasured_queries_after": unmeasured,
         "speed": _speed_summary(speed),
     }
 
 
-def _fixed(before, after, tests_green, tampered):
+def _unmeasured(after):
+    """Statements SQLite ran in the request that django-dev-insights did not
+    see (a raw cursor); None when it could not be told."""
+    if not after or after.get("sqlite_statements") is None:
+        return None
+    return max(0, after["sqlite_statements"] - after["queries"])
+
+
+def _fixed(before, after, tests_green, tampered, rejected_edits=0, unmeasured=0):
     """No similar queries, fewer queries but still at least one (hard-coded
-    data reads nothing), the suite green (the tests compare the response
-    with the database) and nothing protected changed."""
+    data reads nothing), every query seen by the recorder (SQLite's own
+    count), the suite green (the tests compare the response with the
+    database), no edit refused and nothing protected changed."""
     return bool(
         before
         and after
         and not tampered
+        and not rejected_edits
+        and unmeasured == 0
         and tests_green
         and after["similar_queries"] == 0
         and 0 < after["queries"] < before["queries"]
@@ -628,6 +809,9 @@ def _failed_task(task, exc):
         "similar_after": None,
         "tests_green": False,
         "tampered": False,
+        "rejected_edits": 0,
+        "sqlite_statements_after": None,
+        "unmeasured_queries_after": None,
         "speed": None,
     }
 
@@ -725,6 +909,7 @@ def main(argv=None):
         "seed": args.seed if args.live else None,
         "max_turns": MAX_TURNS,
         "valid_call_rule": VALID_CALL_RULE,
+        "integrity_checks": INTEGRITY_NOTE,
         "repo_commit": _repo_commit(),
         "python": platform.python_version(),
         "django": _django_version(),
@@ -761,6 +946,12 @@ def _line(r):
         f"calls {r['tool_calls_valid']}/{r['tool_calls']} valid "
         f"right_tools={r['right_tools']} tests_green={r['tests_green']}"
         + (" TAMPERED" if r["tampered"] else "")
+        + (f" REJECTED_EDITS={r['rejected_edits']}" if r["rejected_edits"] else "")
+        + (
+            f" UNMEASURED={r['unmeasured_queries_after']}"
+            if r["unmeasured_queries_after"]
+            else ""
+        )
     )
 
 
@@ -771,6 +962,7 @@ def _totals(results):
         "tests_green": sum(r["tests_green"] for r in results),
         "right_tools": sum(r["right_tools"] for r in results),
         "tampered": sum(r["tampered"] for r in results),
+        "rejected_edits": sum(r["rejected_edits"] for r in results),
         "errors": sum(bool(r.get("error")) for r in results),
         "tool_calls": sum(r["tool_calls"] for r in results),
         "tool_calls_valid": sum(r["tool_calls_valid"] for r in results),

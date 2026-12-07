@@ -1,6 +1,9 @@
 """Settings of the example shop (Django, SQLite in memory, DEBUG=False as
 test runners use). No pytest-django needed."""
 
+import json
+import os
+
 import django
 import pytest
 from django.conf import settings
@@ -32,3 +35,53 @@ def shop_data():
 
     create_tables()
     seed()
+
+
+@pytest.fixture(autouse=True)
+def sqlite_statements(request):
+    """For the evaluation harness only (examples/eval), when
+    ``DDI_EVAL_SQL_LOG`` is set: counts every statement SQLite runs during
+    each request, also those that do not go through Django (a raw sqlite3
+    cursor), and writes ``{nodeid: [count per request]}`` to that file. The
+    harness compares it with the queries django-dev-insights measured."""
+    path = os.environ.get("DDI_EVAL_SQL_LOG")
+    if not path:
+        yield
+        return
+    from django.core.signals import request_finished, request_started
+    from django.db import connection
+
+    counts = []
+    state = {"on": False}
+
+    def trace(statement):
+        # SELECT QUOTE(?, ...) is Django formatting the parameters of a
+        # query for display (the recorder), not a query of the view
+        quoting = statement.startswith("SELECT QUOTE(") and " FROM " not in statement
+        if state["on"] and not quoting:
+            counts[-1] += 1
+
+    def started(**kwargs):
+        counts.append(0)
+        state["on"] = True
+
+    def finished(**kwargs):
+        state["on"] = False
+
+    connection.ensure_connection()
+    connection.connection.set_trace_callback(trace)
+    request_started.connect(started)
+    request_finished.connect(finished)
+    try:
+        yield
+    finally:
+        request_started.disconnect(started)
+        request_finished.disconnect(finished)
+        connection.connection.set_trace_callback(None)
+        data = {}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        data[request.node.nodeid] = counts
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
