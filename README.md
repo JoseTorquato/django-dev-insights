@@ -303,9 +303,15 @@ It suggests only when **the line of your code that ran the query names the relat
 - the line names several relations that need different fixes;
 - it would be a `prefetch_related` but the manager runs its own query anyway: the repeated query has more conditions or a `LIMIT`, or the line calls `.filter()`, `.first()`, `.get()`, `.order_by()`, … on it. A prefetch would add a query there, not remove one.
 
-A **chain** on the line is followed back to the rows the loop loads: `note.book.author.name` gives `Note.objects.select_related("book__author")`, `note.book.tags.all()` gives `Note.objects.prefetch_related("book__tags")`. Each step must be a relation in your models; if one is not (an attribute of another object), there is no suggestion.
+A **chain** on the line is followed back to the rows the loop loads: `note.book.author.name` gives `Note.objects.select_related("book__author")`, `note.book.tags.all()` gives `Note.objects.prefetch_related("book__tags")`. Each step must be a relation in your models; if one is not (an attribute of another object), there is no suggestion. If a step belongs to several models (two models with an `item` FK), the path is the same for all of them and is given without the model: `queryset.select_related("item__author")`. When a chain shows up as several groups (`item`, `item__author`, `item__author__profile`), they all get the longest path.
 
-One group can come from **several lines** (a serializer that reads `review.writer` and `review.editor`, two FKs to the same table, so the same query). Every query's origin is recorded, the fixes of all lines are merged, `Review.objects.select_related("writer", "editor")`, and if one of the lines names no relation there is no suggestion: a fix that covers half of the N+1 is not offered.
+One group can come from **several lines** (a serializer that reads `review.writer` and `review.editor`, two FKs to the same table, so the same query). The origin of the first 50 queries of each group is recorded (in a loop the lines repeat from the first iterations on). The fixes of all lines are merged, on the model all lines have in common, `Review.objects.select_related("writer", "editor")`, and if one of the lines names no relation there is no suggestion: a fix that covers half of the N+1 is not offered.
+
+The groups of one request are also looked at together:
+- **a loop inside another one** (`for book in author.book_set.all(): book.tags.all()`, whose queries interleave in the request) gives one path from the outer rows, `Author.objects.prefetch_related("book_set__tags")`. Two loops one after the other are not merged;
+- **a deferred foreign key** (`Book.objects.only("title")`, then `book.author`): Django loads `author_id` row by row, and `select_related("author")` on that queryset would raise "cannot be both deferred and traversed", so there is no suggestion. Add the relation to `only()` (`only("title", "author__name").select_related("author")`).
+
+Last, every suggestion must build a query without errors (the `select_related` is compiled to SQL, never executed; `prefetch_related` paths are checked in the models), or it is dropped.
 
 When the named candidates all need the same fix (two models with an `author` FK), the suggestion is given without the model: `queryset.select_related("author")`. A ForeignKey to a proxy model is handled like one to the concrete model. A `unique=True` ForeignKey is still a manager on the other side, so its reverse gets `prefetch_related`; only a `OneToOneField` gets `select_related` in reverse.
 
