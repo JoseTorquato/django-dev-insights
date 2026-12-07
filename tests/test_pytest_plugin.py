@@ -363,6 +363,7 @@ def test_report_has_queries_origin_and_comparison(project, monkeypatch):
     similar = request["similar"][0]
     assert similar["count"] == 3 and '"shop_author"' in similar["signature"]
     assert similar["where"] == "shop/views.py:%d" % _n_plus_one_line()
+    assert similar["suggestion"]["code"] == 'Book.objects.select_related("author")'
     # every query, grouped by signature, with the SQL as executed
     assert [q["count"] for q in request["queries"]] == [3, 1]
     assert "= 1 LIMIT" in request["queries"][0]["example"]
