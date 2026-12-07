@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/). Versions follow simple semantic versioning (major.minor.patch).
 
-## [0.5.0] - YYYY-MM-DD
+## [0.5.0] - 2026-12-07
 
 Measured queries for tools and coding agents: a JSON report from the test suite, a request log from the dev server, an MCP server that measures, compares and proves a fix, and a suggested `select_related` / `prefetch_related` for each N+1 group.
 
@@ -13,6 +13,8 @@ Measured queries for tools and coding agents: a JSON report from the test suite,
 - Nothing to change. No setting or default changed, and the baseline file keeps its format (`"version": 1`): the CI guard passes and fails exactly as before.
 - The report, the request log and the MCP server are opt-in. The MCP server needs the extra: `pip install "django-dev-insights[mcp]"`.
 - Similar-query groups gain a `suggestion` key (JSON output, panel, report) and a `try ...` line (text output, CI guard failure). Code that reads `similar_sqls` and ignores unknown keys is unaffected.
+- `QueryRecorder` entries now carry an `origin` for up to the first 50 executions of each signature (then the 64th, 128th, 256th…), not only the first one. Every entry with an `origin` also has `loaded_by`: how Django ran the query (`iterator` or `prefetch`), `{}` when it ran plainly; an entry without `origin` has no `loaded_by` (not known). Code that reads them and ignores unknown keys is unaffected; code that expected `origin` only on the first entry of a signature should not rely on that any more.
+- `[Connection Reopens Detected]` no longer appears when a request opens a connection that was closed when it started (the first request of a process, or every request with `CONN_MAX_AGE = 0`): only an open connection replaced by another is a reopen.
 
 ### Added
 - **JSON report from the pytest plugin:** `pytest --dev-insights-report=PATH` writes, per test and per view, the metrics (queries, similar queries, template renders, slow and duplicate queries, DB time), every query grouped by signature with the SQL as executed and the project line that ran it (`where`), and the comparison with the baseline (`new`, `worse`, `better`, `same`). Works with pytest-xdist: the controller writes one report with the tests of every worker.
@@ -23,7 +25,7 @@ Measured queries for tools and coding agents: a JSON report from the test suite,
   - `compare(before_id, after_id)` compares two measurements, or one with the baseline;
   - `heavy_requests` reads the dev server's request log.
 
-  It reads only the configured log (only its last 8 MB) and its own measurements, runs pytest only for test files inside the project root, with a timeout that kills the whole process tree, keeps the last 50 measurements (`--keep`) and opens no network connection. Errors are MCP tool errors (`isError: true`) whose message tells apart a node id that matches no test, a test that failed before calling a view and a test not marked `dev_insights`. Works with the MCP Python SDK 1.x (`FastMCP`) and 2.x (`MCPServer`).
+  It reads only the configured log (only its last 8 MB) and its own measurements, runs pytest only for test files inside the project root, with a timeout that kills the whole process tree, keeps the last 50 measurements (`--keep`) and opens no network connection. Errors are MCP tool errors (`isError: true`) whose message tells apart a node id that matches no test, a test that failed before calling a view and a test not marked `dev_insights`; when pytest or pytest-django is missing, or Django is not configured for pytest, the message says so first, with the command to install them (they are not dependencies of the `[mcp]` extra: they belong to the project's test environment). `serverInfo.version` is this package's version. Works with the MCP Python SDK 1.x (`FastMCP`) and 2.x (`MCPServer`).
 - **Suggested fix for N+1 groups:** a similar-query group that comes from following a relation gets a `suggestion` (`method`, `model`, `field`, `relation`, `code`): `select_related` for ForeignKey and OneToOne (forward, and reverse one-to-one), `prefetch_related` for reverse ForeignKey and ManyToMany (both sides). It is inferred from the models' `_meta` and the table and column the repeated query filters on, and given only when the line that ran the query names that relation. A missing fix is preferred to a wrong one:
   - chains are followed back (`note.book.author` → `select_related("book__author")`), the lines of one group are merged (`select_related("writer", "editor")`), a loop inside another gives one path (`prefetch_related("book_set__tags")`), and a step owned by several models gives the path without the model;
   - rows loaded by a `prefetch_related` get the fix inside it, `Prefetch("...", queryset=...select_related(...))` (a `to_attr` is kept);
@@ -38,6 +40,8 @@ Measured queries for tools and coding agents: a JSON report from the test suite,
 - A recorded query has `loaded_by` when Django ran it through `QuerySet.iterator()` (with its `chunk_size`) or `prefetch_related` (lookup, level, `to_attr`, whether a queryset was given, and the model it ran for), read from Django's frames, on both paths (`QueryRecorder` and the DEBUG middleware with `ENABLE_TRACEBACKS`). The suggestions use it.
 
 ### Fixed
+- A false `[Connection Reopens Detected]` on a request that opened a connection closed when it started (see "Upgrading from 0.4").
+- The text output and its tracebacks show paths with `/` on Windows too, like `where` in the JSON.
 - The 0.4.0 wheel also installed the repository's release check as a top-level `scripts` package (`scripts/check_package.py`) in `site-packages`. The wheel now holds only `dev_insights`, and the release check fails if it installs anything else.
 
 ## [0.4.0] - 2026-11-25
@@ -151,7 +155,9 @@ DEV_INSIGHTS_CONFIG = {
 
 ## How to publish a new release
 
-1. Set the version in `pyproject.toml` (`dev_insights.__version__` reads it from the installed package) and turn `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` with the release date.
+Between releases, changes are listed under a `## [Unreleased]` section at the top (create it with the first change after a release).
+
+1. In a release pull request, set the version in `pyproject.toml` (`dev_insights.__version__` reads it from the installed package) and rename `## [Unreleased]` to `## [X.Y.Z] - 2026-12-31`, with the real release date. A section still dated `YYYY-MM-DD` (or with no date) fails `tests/test_packaging.py` and the release workflow.
 2. Merge that through a pull request, with CI green.
 3. Publish a GitHub release with the tag `vX.Y.Z` on that commit. The release workflow (`.github/workflows/publicar.yml`) runs the suite, checks that the tag matches the package version and that this file has a `## [X.Y.Z]` section, builds, checks the wheel in a clean environment and publishes to PyPI through Trusted Publishing. Nothing is uploaded by hand.
 

@@ -34,4 +34,4 @@ python -m flake8 dev_insights tests .github
 
 - One topic per pull request, with a test for each change.
 - Code, docs and commit messages in English.
-- Add a line to `CHANGELOG.md` under `[Unreleased]`.
+- Add a line to `CHANGELOG.md` under `## [Unreleased]` at the top (create the section if the last one is a released version).

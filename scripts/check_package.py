@@ -81,12 +81,33 @@ def check_import(expected_version, source_tree):
     print(f"ok: dev_insights {installed} from {location}")
 
 
+def top_level_names(dist):
+    """``(names, source)``: the top-level names the wheel installs, from
+    ``top_level.txt``, or from ``RECORD`` when the build did not write it
+    (``top_level.txt`` is a setuptools file, not part of the wheel spec)."""
+    top = dist.read_text("top_level.txt")
+    if top is not None:
+        return sorted(set(top.split())), "top_level.txt"
+    names = set()
+    for path in dist.files or []:
+        first = path.parts[0] if path.parts else ""
+        # the metadata folders and the console scripts (../../bin/...)
+        if (
+            not first
+            or first.startswith("..")
+            or first == "__pycache__"
+            or first.endswith((".dist-info", ".data"))
+        ):
+            continue
+        names.add(first[:-3] if first.endswith(".py") else first)
+    return sorted(names), "RECORD"
+
+
 def check_top_level():
-    top = distribution("django-dev-insights").read_text("top_level.txt") or ""
-    names = sorted(set(top.split()))
+    names, source = top_level_names(distribution("django-dev-insights"))
     if names != ["dev_insights"]:
         fail(f"the wheel installs top-level packages {names}, not only dev_insights")
-    print("ok: only dev_insights is installed (top_level.txt)")
+    print(f"ok: only dev_insights is installed ({source})")
 
 
 def check_entry_point():

@@ -3,9 +3,14 @@ wheel holds only ``dev_insights`` (no ``scripts``, ``examples`` or ``tests``).
 """
 
 import ast
+import datetime
 import fnmatch
+import importlib.util
 import os
 import re
+from pathlib import PurePosixPath
+
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # folders that only exist in a working copy (build output, virtualenvs)
@@ -21,11 +26,78 @@ def _version():
     return re.search(r'^version = "([^"]+)"$', _pyproject(), re.M).group(1)
 
 
-def test_changelog_has_a_section_for_the_package_version():
-    # the release workflow refuses a tag without it
+def release_date(changelog, version):
+    """The date of ``## [version] - YYYY-MM-DD``, as the release workflow
+    reads it: ``None`` without the section, ``ValueError`` when the date is
+    not a real one (the ``YYYY-MM-DD`` placeholder)."""
+    match = re.search(rf"^## \[{re.escape(version)}\] - (.*?)\s*$", changelog, re.M)
+    if not match:
+        return None
+    return datetime.date.fromisoformat(match.group(1))
+
+
+def test_changelog_has_a_dated_section_for_the_package_version():
+    # the release workflow refuses a tag without it, or with the placeholder
     with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as f:
         changelog = f.read()
-    assert re.search(rf"^## \[{re.escape(_version())}\] - ", changelog, re.M)
+    version = _version()
+    try:
+        date = release_date(changelog, version)
+    except ValueError:
+        pytest.fail(
+            f"the CHANGELOG section '## [{version}]' has no real date (still "
+            "YYYY-MM-DD?): set the release date before merging the release"
+        )
+    assert date is not None, f"CHANGELOG.md has no '## [{version}] - <date>' section"
+
+
+def test_a_placeholder_date_is_refused():
+    with pytest.raises(ValueError):
+        release_date("## [9.9.9] - YYYY-MM-DD\n", "9.9.9")
+    assert release_date("## [9.9.9] - 2026-12-31\n", "9.9.9") == datetime.date(
+        2026, 12, 31
+    )
+    assert release_date("## [9.9.90] - 2026-12-31\n", "9.9.9") is None
+
+
+def _check_package():
+    spec = importlib.util.spec_from_file_location(
+        "check_package", os.path.join(ROOT, "scripts", "check_package.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _Dist:
+    def __init__(self, top_level, record):
+        self.top_level = top_level
+        self.files = [PurePosixPath(p) for p in record]
+
+    def read_text(self, name):
+        return self.top_level if name == "top_level.txt" else None
+
+
+def test_top_level_names_fall_back_to_record():
+    top_level_names = _check_package().top_level_names
+    record = [
+        "dev_insights/__init__.py",
+        "dev_insights/mcp_server.py",
+        "django_dev_insights-0.5.0.dist-info/RECORD",
+        "../../Scripts/django-dev-insights-mcp.exe",
+    ]
+    assert top_level_names(_Dist("dev_insights\n", record)) == (
+        ["dev_insights"],
+        "top_level.txt",
+    )
+    assert top_level_names(_Dist(None, record)) == (["dev_insights"], "RECORD")
+    # the 0.4.0 wheel: a top-level scripts package
+    bad = record + ["scripts/check_package.py", "scripts/__pycache__/x.pyc"]
+    assert top_level_names(_Dist(None, bad))[0] == ["dev_insights", "scripts"]
+    assert top_level_names(_Dist(None, record + ["helper.py"]))[0] == [
+        "dev_insights",
+        "helper",
+    ]
 
 
 def _excluded_patterns():

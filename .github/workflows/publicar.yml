@@ -54,8 +54,16 @@ jobs:
             exit 1
           fi
           # a release without its CHANGELOG section ships notes nobody wrote
-          if ! grep -q "^## \[$tag\]" CHANGELOG.md; then
-            echo "::error::CHANGELOG.md has no '## [$tag]' section."
+          header=$(awk -v h="## [$tag] - " 'index($0, h) == 1 { print; exit }' CHANGELOG.md)
+          if [ -z "$header" ]; then
+            echo "::error::CHANGELOG.md has no '## [$tag] - <release date>' section."
+            exit 1
+          fi
+          # ...and one still dated YYYY-MM-DD ships a placeholder on PyPI
+          date="${header#"## [$tag] - "}"
+          date="${date%$'\r'}"
+          if ! python -c "import datetime, sys; datetime.date.fromisoformat(sys.argv[1])" "$date" 2>/dev/null; then
+            echo "::error::the CHANGELOG section '## [$tag]' is dated '$date', not a real date: replace it with the release date (e.g. 2026-12-31) before tagging."
             exit 1
           fi
 

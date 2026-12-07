@@ -268,6 +268,27 @@ class TestConnectionCollector:
         metrics = collector.get_metrics()
         assert "default" in metrics["connection_reopens"]
 
+    def test_opening_a_closed_connection_is_not_a_reopen(self):
+        # the first request of a process (or CONN_MAX_AGE=0): the connection
+        # is None at the start and opened by the request
+        reload_config()
+        from dev_insights.collectors.connection import ConnectionCollector
+
+        mock_conn = MagicMock()
+        mock_conn.queries = []
+        mock_conn.connection = None
+
+        with patch("dev_insights.collectors.connection.connections") as mock_conns:
+            mock_conns.__iter__ = lambda self: iter(["default"])
+            mock_conns.__getitem__ = lambda self, key: mock_conn
+
+            collector = ConnectionCollector()
+            collector.start_collect()
+            mock_conn.connection = object()  # opened by the request
+            collector.finish_collect()
+
+        assert collector.get_metrics()["connection_reopens"] == []
+
     def test_no_setup_queries(self):
         reload_config()
         from dev_insights.collectors.connection import ConnectionCollector

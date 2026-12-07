@@ -43,7 +43,7 @@ pip install django-dev-insights
 pip install "django-dev-insights[mcp]"     # with the MCP server for coding agents
 ```
 
-The MCP server, the JSON report, the request log and the suggested fixes need **0.5.0 or newer**. The CI guard (pytest plugin) and the similar-query count need **0.4.0 or newer**. Upgrading from 0.3? See the "Upgrading from 0.3" notes in [CHANGELOG.md](CHANGELOG.md). On Django older than 4.2, pin Django (or `django-dev-insights<0.4`) first: otherwise pip upgrades Django to install 0.4.
+The MCP server, the JSON report, the request log and the suggested fixes need **0.5.0 or newer**. The CI guard (pytest plugin) and the similar-query count need **0.4.0 or newer**. Upgrading from 0.3? See the "Upgrading from 0.3" notes in [CHANGELOG.md](https://github.com/JoseTorquato/django-dev-insights/blob/main/CHANGELOG.md). On Django older than 4.2, pin Django (or `django-dev-insights<0.4`) first: otherwise pip upgrades Django to install 0.4.
 
 **Compatibility:** Python 3.10–3.13 and Django 4.2, 5.0, 5.1, 5.2, 6.0 and 6.1 — every one of these Django versions and Python versions is exercised in CI.
 
@@ -93,14 +93,14 @@ The panel shows a table of recent requests with:
 
 ### Text output (default)
 
-Colored, human-readable lines with expandable detail sections:
+Colored, human-readable lines with expandable detail sections (paths always with `/`, also on Windows):
 
 ```
-[DevInsights] Path: /users/45 | Total: 4821.37ms | DB Queries: 36 | DB Time: 4120.5ms | !! DUPLICATES: 12 !! | !! SIMILAR (N+1?): 30 !!
+[DevInsights] Path: /users/45 | Total Time: 4821.37ms | DB Queries: 36 | DB Time: 4120.5ms | !! DUPLICATES: 12 !! | !! SIMILAR (N+1?): 30 !!
     [Duplicated SQLs]:
       -> (4x) SELECT "users"."id", ...
          Traceback:
-         app/views.py:123 in user_detail -> User.objects.filter(...)
+app/views.py:123 in user_detail -> User.objects.filter(...)
     [Similar SQLs (same query, different params)]:
       -> (26x) SELECT "orders"."id", ... WHERE "orders"."user_id" = ?
          at app/views.py:131 in user_detail
@@ -195,7 +195,7 @@ DEV_INSIGHTS_CONFIG = {
 | Collector | Config key | What it does |
 |-----------|-----------|--------------|
 | **DBCollector** | `'db'` | Query count, DB time, exact duplicates, similar queries (N+1), slow query detection. Optional stack traces, captured when each query runs. |
-| **ConnectionCollector** | `'connection'` | Detects setup queries (`SET search_path`, `SELECT VERSION`, `SHOW`) and connection reopens. |
+| **ConnectionCollector** | `'connection'` | Detects setup queries (`SET search_path`, `SELECT VERSION`, `SHOW`) and connection reopens (`[Connection Reopens Detected]`: a connection that was open when the request started was replaced by another; opening a closed one, as on the first request or with `CONN_MAX_AGE = 0`, is not a reopen). |
 | **TemplateCollector** | `'template'` | Measures render time of each Django template. Opt-in — add `'template'` to `ENABLED_COLLECTORS`. |
 
 ---
@@ -341,9 +341,15 @@ metrics["similar_sqls"][0]["origin"] # {"file": "shop/views.py", "line": 12, "fu
 
 `QueryRecorder` uses `connection.execute_wrapper`, so it works with `DEBUG = False` (Django's test runner and pytest-django force it). It records queries from the current thread, on every database alias. The origin — the innermost frame of your code, skipping Django, this library and installed packages — is captured when the query runs, for the first 50 executions of each signature (then the 64th, 128th, 256th…).
 
+On Python 3.11 and older, a query run inside a list, dict or set comprehension shows the comprehension as the function (`in <listcomp>`, `<dictcomp>`, `<setcomp>`); the file and line are still the comprehension's line in your code. From Python 3.12 comprehensions are inlined and the enclosing function is shown.
+
 ## CI guard: a per-view query baseline that only tightens
 
-The package ships a pytest plugin (auto-registered, inert until a test uses it). Mark the tests that exercise your views:
+The package ships a pytest plugin (auto-registered, inert until a test uses it).
+
+**Requirements:** `pytest`, and Django configured for the tests: usually [pytest-django](https://pytest-django.readthedocs.io/) with `DJANGO_SETTINGS_MODULE` set (in `pytest.ini` / `pyproject.toml` or in the environment). A `conftest.py` that configures Django yourself works too. Neither is a dependency of this package: install them in your test environment (`pip install pytest pytest-django`).
+
+Mark the tests that exercise your views:
 
 ```python
 import pytest
@@ -518,6 +524,8 @@ The same measurement that gates your CI is what the agent reads: queries counted
 pip install "django-dev-insights[mcp]"     # the official MCP Python SDK (mcp>=1.2)
 ```
 
+**Requirements:** `measure` runs your tests with the CI guard, so the project needs what the guard needs: `pytest`, `pytest-django` (or a `conftest.py` that configures Django) and `DJANGO_SETTINGS_MODULE`, installed in the Python that runs the tests (`--python`, by default the server's own). The `[mcp]` extra does **not** install them: they belong to your project's test environment, which usually pins them already, and an extra cannot know whether you configure Django with pytest-django or your own `conftest.py`. If one is missing, `measure` says so first, with the command to install it.
+
 Claude Code, from the project root:
 
 ```bash
@@ -561,7 +569,7 @@ Measurements contain SQL with its parameters. The server writes a `.gitignore` (
 
 ### Example project and agent evaluation
 
-The repository (not the package) has a small Django project with four planted N+1s (ForeignKey, ManyToMany, reverse ForeignKey and template), one test each, and a harness that evaluates a model on fixing them with the MCP tools: tool calls, queries before and after, the suite green, tokens per second. See [examples/README.md](examples/README.md).
+The repository (not the package) has a small Django project with four planted N+1s (ForeignKey, ManyToMany, reverse ForeignKey and template), one test each, and a harness that evaluates a model on fixing them with the MCP tools: tool calls, queries before and after, the suite green, tokens per second. See [examples/README.md](https://github.com/JoseTorquato/django-dev-insights/blob/main/examples/README.md).
 
 ```bash
 pip install -e ".[mcp]" pytest
@@ -590,4 +598,4 @@ Contributions are welcome. Please open an issue or PR with a clear description a
 
 ## License
 
-MIT — see [LICENSE](LICENSE) for details.
+MIT — see [LICENSE](https://github.com/JoseTorquato/django-dev-insights/blob/main/LICENSE) for details.

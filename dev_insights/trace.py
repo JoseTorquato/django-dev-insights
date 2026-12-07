@@ -162,7 +162,9 @@ def format_origin(origin):
     """``path/to/file.py:12 in func``, or an empty string."""
     if not origin:
         return ""
-    return f"{origin['file']}:{origin['line']} in {origin['func']}"
+    # always with "/", as ``where`` in the JSON (Windows paths have "\")
+    path = str(origin["file"]).replace("\\", "/")
+    return f"{path}:{origin['line']} in {origin['func']}"
 
 
 def capture_traceback(depth=5):
@@ -198,6 +200,6 @@ def format_traceback(frames):
     """Format a list of frames into a readable multi-line string."""
     lines = []
     for filename, lineno, func, text in frames:
-        rel = _display_path(filename)
+        rel = _display_path(filename).replace("\\", "/")
         lines.append(f"{rel}:{lineno} in {func} -> {text}")
     return "\n".join(lines)

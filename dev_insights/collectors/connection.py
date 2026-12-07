@@ -12,7 +12,8 @@ class ConnectionCollector:
 
     Collects setup queries executed on each connection (like `SET search_path`,
     `SELECT VERSION`, etc.) and detects if a connection was reopened during the
-    request (change in the underlying `connection` object).
+    request (an open `connection` object replaced by another one; opening a
+    connection that was closed when the request started is not a reopen).
     """
 
     def __init__(self):
@@ -26,6 +27,7 @@ class ConnectionCollector:
             self._start[alias] = {
                 "start_query_count": len(getattr(conn, "queries", [])),
                 "start_conn_id": id(getattr(conn, "connection", None)),
+                "start_was_open": getattr(conn, "connection", None) is not None,
             }
 
     def finish_collect(self):
@@ -60,12 +62,13 @@ class ConnectionCollector:
             total_setup += len(alias_setup)
 
             current_conn_id = id(getattr(conn, "connection", None))
-            # if the underlying connection id changed to a non-None object,
-            # consider that a reopen/reconnect occurred
-            if (
-                start.get("start_conn_id") != current_conn_id
-                and current_conn_id is not None
-            ):
+            # a reopen is an open connection replaced by another one. A
+            # connection that was closed at the start and opened by the
+            # request (the first request of the process, or CONN_MAX_AGE=0)
+            # is the normal first connection, not a reopen.
+            was_open = start.get("start_was_open", True)
+            is_open = getattr(conn, "connection", None) is not None
+            if was_open and is_open and start.get("start_conn_id") != current_conn_id:
                 reopens.append(alias)
 
         self.stats = {
