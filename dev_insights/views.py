@@ -4,6 +4,7 @@ from django.conf import settings
 from django.http import HttpResponse, HttpResponseForbidden
 
 from .store import get_history
+from .suggest import format_suggestion
 from .trace import format_origin
 
 _PANEL_TEMPLATE = os.path.join(os.path.dirname(__file__), "panel.html")
@@ -59,7 +60,11 @@ def panel_view(request):
                 cnt = s.get("count", 0)
                 origin = format_origin(s.get("origin"))
                 at = f" <em>at {_escape(origin)}</em>" if origin else ""
-                similar_details += f'<div class="detail sim">({cnt}x) {sig}{at}</div>'
+                hint = format_suggestion(s.get("suggestion"))
+                fix = f'<div class="fix">{_escape(hint)}</div>' if hint else ""
+                similar_details += (
+                    f'<div class="detail sim">({cnt}x) {sig}{at}{fix}</div>'
+                )
 
         # Slow query details
         slow_details = ""

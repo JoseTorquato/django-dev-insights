@@ -23,6 +23,8 @@ Two different counts come out of it:
 
 from collections import OrderedDict
 
+from .suggest import suggest
+
 
 def _first(entries, key):
     for entry in entries:
@@ -73,6 +75,9 @@ def summarize(entries, slow_threshold_ms):
                 value = _first(group, extra)
                 if value:
                     item[extra] = value
+            suggestion = suggest(signature, item.get("origin"))
+            if suggestion:
+                item["suggestion"] = suggestion
             similar_sqls.append(item)
     # most repeated first: that is the one worth looking at
     similar_sqls.sort(key=lambda item: -item["count"])

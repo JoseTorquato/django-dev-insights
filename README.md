@@ -274,6 +274,35 @@ The origin is the innermost frame of *your* code when the query ran. Frames from
 - **N+1 triggered from a template** (`{{ book.author.name }}` in a loop): the query runs while Django renders, so the origin is the line in your view that calls `render(...)`, not the line in the `.html` file.
 - **Your own code installed as a regular package** (in `site-packages`) is skipped like any other dependency: the origin falls back to the first frame outside it, which is usually the view that called it. If nothing of yours is on the stack, there is no origin. Editable installs (`pip install -e`) live outside `site-packages` and are reported normally.
 
+### Suggested fix: `select_related` or `prefetch_related`
+
+When a group of similar queries comes from following a relation in a loop, the output says which call removes it:
+
+```
+    [Similar SQLs (same query, different params)]:
+      -> (3x) SELECT "shop_author"."id", "shop_author"."name" FROM "shop_author" WHERE "shop_author"."id" = ? LIMIT ?
+         at shop/views.py:16 in books
+         try Book.objects.select_related("author") on the queryset that loads the rows
+```
+
+It is read from your models (`_meta`), matching the table and column the repeated query filters on:
+
+| Repeated query filters… | Relation | Suggestion |
+|---|---|---|
+| a table by its primary key | ForeignKey or OneToOne to it | `select_related("field")` |
+| a table by one of its unique FK columns | reverse OneToOne | `select_related("accessor")` |
+| a table by one of its FK columns | reverse ForeignKey | `prefetch_related("accessor")` (e.g. `book_set`) |
+| a many-to-many table by one of its two columns | ManyToMany, either side | `prefetch_related("field")` |
+
+It never guesses. There is no suggestion when:
+- the query does not have one of these shapes (raw SQL, a filter on another column);
+- the table or column is not a model's;
+- several relations would run the same query with different fixes, and the line that ran it does not name exactly one of them (`review.writer.name` names `writer`).
+
+When every candidate needs the same fix (two models with an `author` FK), the suggestion is given without the model: `queryset.select_related("author")`.
+
+It appears in the text output, in the JSON output and panel (`similar_sqls[].suggestion`: `method`, `model`, `field`, `relation`, `code`), and in the CI guard's failure message.
+
 ## Recording queries without DEBUG
 
 ```python

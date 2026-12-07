@@ -100,6 +100,7 @@ def test_n_plus_one_regression_fails_with_view_query_and_origin(project, monkeyp
         '        titles.append(f"{book.title} by {book.author.name}")  # N+1 line'
     )
     assert "at shop/views.py:%d in books" % line in out.replace(chr(92), "/"), out
+    assert 'try Book.objects.select_related("author") on the queryset' in out
     assert UPDATE in out
     # a failing check never rewrites the baseline
     assert json.loads(_baseline(project))["views"]["GET shop:books"]["queries"] == 1
