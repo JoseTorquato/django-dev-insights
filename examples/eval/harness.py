@@ -494,6 +494,8 @@ class Sandbox:
 
 
 def _protected_files(root):
+    """The protected files, then the protected folders (``tests/``)."""
+    folders = []
     for name in PROTECTED:
         top = os.path.join(root, name)
         if os.path.isfile(top):
@@ -501,22 +503,26 @@ def _protected_files(root):
         elif os.path.isdir(top):
             for folder, _, names in os.walk(top):
                 if "__pycache__" not in folder:
+                    folders.append(folder)
                     for file in names:
                         yield os.path.join(folder, file)
+    yield from folders
 
 
 def _set_read_only(root, read_only):
     """The tests, conftest, settings, urls and baseline read-only while the
     model's code runs: rewriting a test during the collection and putting it
-    back at the end (the hash would not see it) fails."""
+    back at the end (the hash would not see it) fails. The ``tests/`` folder
+    too: on POSIX a file is deleted and created through its folder. (The
+    files at the root of the copy stay covered by the hash and the AST
+    check: the root itself must stay writable.)"""
     import stat
 
-    for path in _protected_files(root):
+    write = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    paths = list(_protected_files(root))
+    for path in paths if read_only else reversed(paths):
         mode = os.stat(path).st_mode
-        if read_only:
-            os.chmod(path, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
-        else:
-            os.chmod(path, mode | stat.S_IWUSR)
+        os.chmod(path, mode & ~write if read_only else mode | stat.S_IWUSR)
 
 
 def _count_tests(folder):
