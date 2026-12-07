@@ -285,6 +285,8 @@ When a group of similar queries comes from following a relation in a loop, the o
          try Book.objects.select_related("author") on the queryset that loads the rows
 ```
 
+It is a hint ("try"), not a verdict: check the result with the numbers before and after.
+
 It is read from your models (`_meta`), matching the table and column the repeated query filters on:
 
 | Repeated query filters… | Relation | Suggestion |
@@ -294,12 +296,13 @@ It is read from your models (`_meta`), matching the table and column the repeate
 | a table by one of its FK columns | reverse ForeignKey | `prefetch_related("accessor")` (e.g. `book_set`) |
 | a many-to-many table by one of its two columns | ManyToMany, either side | `prefetch_related("field")` |
 
-It never guesses. There is no suggestion when:
-- the query does not have one of these shapes (raw SQL, a filter on another column);
+It suggests only when **the line of your code that ran the query names the relation** (`book.author`, `author.book_set`, `book.tags`). The shape of the query alone is not enough: `Author.objects.get(pk=i)` or `Book.objects.filter(author_id=i).count()` in a loop look the same and are not fixed by `select_related` / `prefetch_related`. So there is no suggestion when:
+- the query does not have one of these shapes (raw SQL, a filter on another column), or is a `COUNT` / `EXISTS`;
 - the table or column is not a model's;
-- several relations would run the same query with different fixes, and the line that ran it does not name exactly one of them (`review.writer.name` names `writer`).
+- **there is no origin line, or it names none of the candidate relations**. That includes an N+1 triggered from a **template** (`{{ book.author.name }}` in a loop): its origin is the `render(...)` line in the view, so it gets no suggestion. Missing a fix is better than a wrong one;
+- the line names several relations that need different fixes.
 
-When every candidate needs the same fix (two models with an `author` FK), the suggestion is given without the model: `queryset.select_related("author")`.
+When the named candidates all need the same fix (two models with an `author` FK), the suggestion is given without the model: `queryset.select_related("author")`. A ForeignKey to a proxy model is handled like one to the concrete model. A `unique=True` ForeignKey is still a manager on the other side, so its reverse gets `prefetch_related`; only a `OneToOneField` gets `select_related` in reverse.
 
 It appears in the text output, in the JSON output and panel (`similar_sqls[].suggestion`: `method`, `model`, `field`, `relation`, `code`), and in the CI guard's failure message.
 

@@ -12,12 +12,22 @@ which table was filtered by which column, and Django's model metadata
 - ``... WHERE <m2m table>.<col> = ?``: ManyToMany, either side
   -> ``prefetch_related``.
 
-The rule is to **never guess**: when the SQL does not match one of these
-shapes, when the table or column is not a model's, or when more than one
-relation fits with different fixes and the line that ran the query does not
-name exactly one of them, there is no suggestion (``None``). Several models
-that need the same fix (``.select_related("author")``) give that fix without
-a model.
+A suggestion is given only when the line of your code that ran the query
+**names the relation** (``book.author``, ``author.book_set``): a query of the
+right shape is not enough, because ``Author.objects.get(pk=i)`` in a loop or
+``Book.objects.filter(author_id=i).count()`` produce the same shape and are
+not fixed by ``select_related`` / ``prefetch_related``. So there is no
+suggestion (``None``) when:
+
+- the SQL does not match one of the shapes above, or is a ``COUNT`` /
+  ``EXISTS`` (``SELECT 1 AS``);
+- the table or column is not a model's;
+- there is no origin line (an N+1 from a template: the origin is the
+  ``render(...)`` line), or it names none of the candidate relations, or it
+  names several that need different fixes.
+
+Several candidates named on the line that need the same fix
+(``.select_related("author")``) give that fix without a model.
 """
 
 import linecache
@@ -32,9 +42,18 @@ _WHERE = re.compile(
 )
 
 
+_AGGREGATE = re.compile(
+    r"^\s*SELECT\s+(?:DISTINCT\s+)?(?:COUNT\s*\(|1\s+AS\b|\(?\s*EXISTS\b)"
+    r"|\bEXISTS\s*\(",
+    re.IGNORECASE,
+)
+
+
 def _parse(signature):
     sql = signature or ""
     if not sql.lstrip().upper().startswith("SELECT"):
+        return None
+    if _AGGREGATE.search(sql):  # .count() / .exists(): not loading related rows
         return None
     from_match = _FROM.search(sql)
     where_match = _WHERE.search(sql)
@@ -57,7 +76,9 @@ def _label(model):
 
 def _forward_candidates(models, table, column):
     """Forward FK / OneToOne fields whose target is ``table``.``column``."""
-    target = next((m for m in models if m._meta.db_table == table), None)
+    target = next(
+        (m for m in models if m._meta.db_table == table and not m._meta.proxy), None
+    )
     if target is None:
         return []
     found = []
@@ -67,7 +88,9 @@ def _forward_candidates(models, table, column):
                 continue
             if not (field.many_to_one or field.one_to_one):
                 continue
-            if field.related_model is not target:
+            related = field.related_model
+            # a FK to a proxy model reads the concrete model's table
+            if related is None or related._meta.concrete_model is not target:
                 continue
             if field.target_field.column != column:
                 continue
@@ -94,7 +117,9 @@ def _reverse_candidates(models, from_table, table, column):
         accessor = field.remote_field.get_accessor_name()
         if not accessor or _hidden(field.remote_field):
             continue
-        if field.one_to_one or field.unique:
+        # a unique ForeignKey still gives a manager (author.badge_set):
+        # only a OneToOneField gives one object
+        if field.one_to_one:
             found.append(
                 (field.related_model, accessor, "select_related", "reverse_one_to_one")
             )
@@ -160,9 +185,7 @@ def _agree(candidates):
 
 def _pick(candidates, origin):
     unique = list(dict.fromkeys(candidates))
-    choice = _agree(unique)
-    if choice is not None:
-        return choice
+    # always: the line that ran the query must follow the relation by name
     line = _source_line(origin)
     if not line:
         return None

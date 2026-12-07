@@ -176,7 +176,7 @@ def _format_text(metrics):
                 lines.append(f"{Fore.YELLOW}         at {origin}{Style.RESET_ALL}")
             hint = format_suggestion(item.get("suggestion"))
             if hint:
-                lines.append(f"{Fore.GREEN}         {hint}{Style.RESET_ALL}")
+                lines.append(f"         {hint}")
 
     # Slow queries
     if db_metrics.get("slow_query_count", 0) > 0:
