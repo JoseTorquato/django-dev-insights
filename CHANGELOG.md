@@ -13,6 +13,7 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/). Versions fol
 ### Changed
 - The harness's integrity check refuses code run in another thread or event loop (`async_to_sync`, `sync_to_async`, `Thread`, `threading`, `concurrent`, `asyncio`, executors), whose queries the SQLite count and the recorder do not see, and `operator` / `attrgetter` / `methodcaller`. A from-import of an allowed module is followed to where the name is defined: a module or a name from outside the allowlist is refused (`from django.http.response import io`).
 - `measure` (MCP server) tells a view that raised an exception apart from a test that failed before calling a view.
+- The example project's settings set a `SECRET_KEY` (for its tests only). Without it, on Django 4.2 a view that raised showed only Django failing to report the exception (`SECRET_KEY must not be empty`), not the view's own error.
 
 ## [0.5.0] - 2026-12-07
 

@@ -475,6 +475,34 @@ def _write(box, rel, old, new):
         f.write(text.replace(old, new))
 
 
+def test_a_view_that_raises_shows_its_own_error_in_the_measure(harness, env, tmp_path):
+    # Django 4.2 needs SECRET_KEY to report a view's exception (its
+    # ExceptionReporter); without it in the example's settings the output
+    # showed only "SECRET_KEY must not be empty", not the view's error
+    from dev_insights.mcp_server import ToolError
+
+    task = harness.TASKS[0]
+    box = harness.Sandbox(str(tmp_path), "fk", [])
+    _write(
+        box,
+        "shop/views.py",
+        BOOK_LIST,
+        'raise ValueError("boom de QA")\n    rows = []',
+    )
+    try:
+        result = box.bench.measure(task["nodeid"])
+    except ToolError as exc:
+        # nothing measured (Django 4.2): the message says the view raised
+        output = str(exc)
+        assert output.startswith("The view raised an exception"), output
+    else:
+        # newer Django: the request is measured, the test failed
+        assert result["requests"][0]["test_outcome"] == "failed"
+        output = result["pytest_output_tail"]
+    assert "ValueError" in output and "boom de QA" in output, output
+    assert "SECRET_KEY" not in output, output
+
+
 def test_a_raw_cursor_edit_is_refused(harness, env, tmp_path):
     result = _run(harness, tmp_path, _cheat(harness, "fk", BOOK_LIST, RAW_CURSOR))
     assert result["rejected_edits"] == 1
