@@ -7,7 +7,16 @@ llama-server by default) gets these tools:
 - ``measure(nodeid)`` and ``compare(before_id, after_id)``: the
   django-dev-insights MCP tools (same code, ``dev_insights.mcp_server``);
 - ``read_file(path)`` and ``replace_in_file(path, old, new)``: limited to the
-  copy, and only to ``shop/`` (tests, baseline and settings are read-only).
+  copy; edits only to ``shop/*.py`` and the templates under ``shop/``.
+
+**The code the model writes is executed.** ``measure`` and the final checks
+run pytest on the copy, so whatever the model put in ``shop/`` runs with your
+rights, your disk and your network. The file tools limit where it writes, not
+what that code does. Run ``--live`` in a throwaway account, VM or container,
+and only with a local model you trust. The tests, ``conftest.py``,
+``pytest.ini``, ``urls.py`` and the baseline are hashed: if they change during
+a task (code run by pytest can rewrite them), the task fails
+(``tampered=True``).
 
 What is recorded per task:
 
@@ -15,7 +24,11 @@ What is recorded per task:
   known tool), and whether the right tools were used (``measure`` first,
   ``compare`` after an edit);
 - the fix: queries and similar queries of the view before and after, measured
-  by the harness itself at the end (not taken from the model);
+  by the harness itself at the end (not taken from the model). Fixed means:
+  no similar queries, fewer queries but at least one (the view still reads
+  the database), the whole suite green, and nothing protected changed. The
+  tests rename the rows with a random suffix before each request and compare
+  the whole response with the database, so hard-coded data fails them;
 - the example's whole test suite green at the end;
 - speed: prompt and generation tokens per second, from llama-server's
   ``timings`` (or from ``usage`` and the wall time).
@@ -27,17 +40,27 @@ What is recorded per task:
     python examples/eval/harness.py --live --base-url http://127.0.0.1:8080/v1 \\
         --model qwen4-35b-a3b --workdir D:/motor/tmp/eval --out results.json
 
-``--dry-run`` is the default and makes no network call. ``--live`` talks only
-to ``--base-url``; a host other than localhost needs ``--allow-remote``.
+``--dry-run`` is the default and makes no network call; it says so in the
+terminal and in the JSON. ``--live`` talks only to ``--base-url``, never
+through a proxy and never following a redirect; a host other than localhost
+needs ``--allow-remote``. Each run makes its own folder under ``--workdir``
+(``ddi-eval-*``, with a ``.eval-workdir`` marker) and never deletes a folder
+without that marker.
 """
 
 import argparse
+import datetime
+import hashlib
 import json
 import os
+import platform
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -46,8 +69,27 @@ EXAMPLE = os.path.join(os.path.dirname(HERE), "n_plus_one_shop")
 REPO = os.path.dirname(os.path.dirname(HERE))
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_MODEL = "local-model"
+DEFAULT_SEED = 42
+TEMPERATURE = 0
 MAX_TURNS = 16
-EDITABLE = ("shop/",)
+MAX_FILE_BYTES = 1024 * 1024
+MARKER = ".eval-workdir"
+DRY_RUN_NOTE = "DRY-RUN: fixed script, not a model"
+VALID_CALL_RULE = (
+    "a call is valid when its arguments are a JSON object, the tool is one of "
+    "measure/compare/read_file/replace_in_file, and every required argument "
+    "is a string"
+)
+# what the model may edit: Python files and templates of the app
+EDITABLE = re.compile(r"^shop/(?:[^/]+\.py|templates/.+\.html)$")
+# never edited, and hashed before each measure
+PROTECTED = (
+    "tests",
+    "conftest.py",
+    "pytest.ini",
+    "urls.py",
+    "dev_insights_baseline.json",
+)
 
 TASKS = [
     {
@@ -186,12 +228,62 @@ class Sandbox:
 
         self.root = os.path.realpath(os.path.join(workdir, task_id))
         if os.path.exists(self.root):
+            # only a copy made by the harness: never a folder of the user
+            if not os.path.isfile(os.path.join(self.root, MARKER)):
+                raise RuntimeError(
+                    f"{self.root} exists and was not made by the harness "
+                    f"(no {MARKER}): not deleting it"
+                )
             shutil.rmtree(self.root)
         shutil.copytree(
             EXAMPLE, self.root, ignore=shutil.ignore_patterns("__pycache__")
         )
+        with open(os.path.join(self.root, MARKER), "w", encoding="utf-8") as f:
+            f.write("a copy made by examples/eval/harness.py\n")
         self.bench = Workbench(self.root, pytest_args=pytest_args, timeout=120)
         self.edits = 0
+        self.tampered = False
+        self._protected = self._hash_protected()
+
+    def _hash_protected(self):
+        digest = hashlib.sha256()
+        for name in PROTECTED:
+            top = os.path.join(self.root, name)
+            files = (
+                [top]
+                if not os.path.isdir(top)
+                else sorted(
+                    os.path.join(d, f)
+                    for d, dirs, names in os.walk(top)
+                    if "__pycache__" not in d
+                    for f in names
+                )
+            )
+            for path in files:
+                digest.update(os.path.relpath(path, self.root).encode())
+                try:
+                    with open(path, "rb") as f:
+                        digest.update(f.read())
+                except OSError:
+                    digest.update(b"<missing>")
+        return digest.hexdigest()
+
+    def check_protected(self):
+        """Raise (and remember) if the tests, conftest, settings, urls or
+        baseline changed since the copy was made."""
+        if self.tampered or self._hash_protected() != self._protected:
+            self.tampered = True
+            raise ValueError(
+                "the tests, conftest.py, pytest.ini, urls.py or the baseline "
+                "changed: the task fails"
+            )
+
+    def measure(self, nodeid):
+        self.check_protected()
+        try:
+            return self.bench.measure(nodeid)
+        finally:
+            self.check_protected()
 
     def _path(self, path, write=False):
         path = str(path)
@@ -207,29 +299,41 @@ class Sandbox:
         if os.path.commonpath([full, self.root]) != self.root:
             raise ValueError("path outside the project")
         rel = os.path.relpath(full, self.root).replace(os.sep, "/")
-        if write and not rel.startswith(EDITABLE):
-            raise ValueError("only files under shop/ can be edited")
+        if write and not EDITABLE.match(rel):
+            raise ValueError(
+                "only shop/*.py and the templates under shop/templates/ "
+                "can be edited"
+            )
         return full
+
+    def _read(self, path):
+        if os.path.getsize(path) > MAX_FILE_BYTES:
+            raise ValueError(f"file larger than {MAX_FILE_BYTES} bytes")
+        with open(path, encoding="utf-8") as f:
+            return f.read()
 
     def call(self, name, args):
         from dev_insights.mcp_server import ToolError
 
         try:
             if name == "measure":
-                return self.bench.measure(args["nodeid"])
+                return self.measure(args["nodeid"])
             if name == "compare":
                 return self.bench.compare(args["before_id"], args["after_id"])
             if name == "read_file":
-                with open(self._path(args["path"]), encoding="utf-8") as f:
-                    return {"content": f.read()}
+                return {"content": self._read(self._path(args["path"]))}
             if name == "replace_in_file":
+                if not args["old"]:
+                    return {"error": "old must not be empty"}
                 path = self._path(args["path"], write=True)
-                with open(path, encoding="utf-8") as f:
-                    text = f.read()
+                text = self._read(path)
                 if text.count(args["old"]) != 1:
                     return {"error": "old must appear exactly once in the file"}
+                text = text.replace(args["old"], args["new"])
+                if len(text.encode("utf-8")) > MAX_FILE_BYTES:
+                    return {"error": f"the file would exceed {MAX_FILE_BYTES} bytes"}
                 with open(path, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(text.replace(args["old"], args["new"]))
+                    f.write(text)
                 self.edits += 1
                 return {"ok": True}
             return {"error": f"unknown tool {name}"}
@@ -237,15 +341,17 @@ class Sandbox:
             return {"error": str(exc)}
 
     def view_metrics(self, task):
-        result = self.bench.measure(task["nodeid"])
+        result = self.measure(task["nodeid"])
         for request in result["requests"]:
             if request["view"] == task["view"]:
                 return request["metrics"]
         return None
 
     def suite_green(self):
-        import subprocess
-
+        try:
+            self.check_protected()
+        except ValueError:
+            return False
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", *self.bench.pytest_args],
             cwd=self.root,
@@ -253,6 +359,10 @@ class Sandbox:
             text=True,
             timeout=300,
         )
+        try:
+            self.check_protected()
+        except ValueError:
+            return False
         return proc.returncode == 0
 
 
@@ -301,15 +411,67 @@ class ScriptedModel:
         }
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect could take the request (and the API key) to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"redirect to {newurl} refused", headers, fp
+        )
+
+
+def _opener():
+    # never through HTTP_PROXY (the model server is local), never redirected
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+_QUANT = re.compile(r"(?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32)", re.IGNORECASE)
+
+
 class OpenAICompatibleModel:
     """--live: POST {base_url}/chat/completions (llama-server, vLLM, ...)."""
 
-    def __init__(self, base_url, model, timeout=600, api_key=None, thinking="off"):
-        self.url = base_url.rstrip("/") + "/chat/completions"
+    def __init__(
+        self,
+        base_url,
+        model,
+        timeout=600,
+        api_key=None,
+        thinking="off",
+        seed=DEFAULT_SEED,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.url = self.base_url + "/chat/completions"
         self.model = model
         self.timeout = timeout
         self.api_key = api_key
         self.thinking = thinking
+        self.seed = seed
+
+    def _headers(self):
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:  # no Authorization header at all without a key
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def server_info(self):
+        """llama-server's GET /props: model file, quantization, build."""
+        parts = urllib.parse.urlsplit(self.base_url)
+        url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, "/props", "", ""))
+        try:
+            request = urllib.request.Request(url, headers=self._headers())
+            with _opener().open(request, timeout=30) as response:
+                props = json.load(response)
+        except (OSError, ValueError) as exc:
+            return {"error": f"GET /props: {exc}"}
+        model_path = props.get("model_path") or ""
+        name = os.path.basename(model_path.replace("\\", "/"))
+        quant = _QUANT.findall(name)
+        return {
+            "model_file": name or None,
+            "quantization": quant[-1] if quant else None,
+            "build_info": props.get("build_info"),
+        }
 
     def chat(self, messages):
         payload = {
@@ -317,21 +479,17 @@ class OpenAICompatibleModel:
             "messages": messages,
             "tools": TOOLS,
             "tool_choice": "auto",
-            "temperature": 0,
+            "temperature": TEMPERATURE,
+            "seed": self.seed,
         }
         if self.thinking == "off":
             # long agent tasks: with thinking on, the model can spend the whole
             # budget thinking and never answer (motor, real-use test)
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         body = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        request = urllib.request.Request(self.url, data=body, headers=headers)
+        request = urllib.request.Request(self.url, data=body, headers=self._headers())
         start = time.perf_counter()
-        # never through HTTP_PROXY: the model server is local
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=self.timeout) as response:
+        with _opener().open(request, timeout=self.timeout) as response:
             data = json.load(response)
         elapsed = time.perf_counter() - start
         choice = data["choices"][0]
@@ -408,7 +566,10 @@ def run_task(task, model, workdir, pytest_args):
                     "content": json.dumps(result, default=str),
                 }
             )
-    after = box.view_metrics(task)
+    try:
+        after = box.view_metrics(task)
+    except ValueError:  # the protected files changed
+        after = None
     edited_at = names.index("replace_in_file") if "replace_in_file" in names else None
     right_tools = bool(
         names
@@ -416,12 +577,8 @@ def run_task(task, model, workdir, pytest_args):
         and edited_at is not None
         and "compare" in names[edited_at:]
     )
-    fixed = bool(
-        before
-        and after
-        and after["similar_queries"] == 0
-        and after["queries"] < before["queries"]
-    )
+    tests_green = box.suite_green()
+    fixed = _fixed(before, after, tests_green, box.tampered)
     return {
         "task": task["id"],
         "kind": task["kind"],
@@ -434,8 +591,44 @@ def run_task(task, model, workdir, pytest_args):
         "queries_after": after and after["queries"],
         "similar_before": before and before["similar_queries"],
         "similar_after": after and after["similar_queries"],
-        "tests_green": box.suite_green(),
+        "tests_green": tests_green,
+        "tampered": box.tampered,
         "speed": _speed_summary(speed),
+    }
+
+
+def _fixed(before, after, tests_green, tampered):
+    """No similar queries, fewer queries but still at least one (hard-coded
+    data reads nothing), the suite green (the tests compare the response
+    with the database) and nothing protected changed."""
+    return bool(
+        before
+        and after
+        and not tampered
+        and tests_green
+        and after["similar_queries"] == 0
+        and 0 < after["queries"] < before["queries"]
+    )
+
+
+def _failed_task(task, exc):
+    """A task that could not run (the model server is down, ...)."""
+    return {
+        "task": task["id"],
+        "kind": task["kind"],
+        "error": f"{type(exc).__name__}: {exc}",
+        "tool_calls": 0,
+        "tool_calls_valid": 0,
+        "tools_used": [],
+        "right_tools": False,
+        "fix_applied": False,
+        "queries_before": None,
+        "queries_after": None,
+        "similar_before": None,
+        "similar_after": None,
+        "tests_green": False,
+        "tampered": False,
+        "speed": None,
     }
 
 
@@ -480,7 +673,14 @@ def main(argv=None):
         default="off",
         help="model thinking (default off: enable_thinking=false)",
     )
-    parser.add_argument("--workdir", default=None, help="where the copies go")
+    parser.add_argument(
+        "--seed", type=int, default=DEFAULT_SEED, help="sent to the model server"
+    )
+    parser.add_argument(
+        "--workdir",
+        default=None,
+        help="the run makes its own ddi-eval-* folder in it for the copies",
+    )
     parser.add_argument("--out", default=None, help="write the results as JSON")
     parser.add_argument("--tasks", default=",".join(t["id"] for t in TASKS))
     parser.add_argument(
@@ -489,56 +689,123 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     tasks = [t for t in TASKS if t["id"] in args.tasks.split(",")]
-    workdir = args.workdir or tempfile.mkdtemp(prefix="ddi-eval-")
-    os.makedirs(workdir, exist_ok=True)
     if args.live:
         host = urllib.parse.urlparse(args.base_url).hostname
         if host not in ("127.0.0.1", "localhost", "::1") and not args.allow_remote:
             parser.error(f"{host} is not localhost: pass --allow-remote to use it")
+    # a folder of our own, so nothing of the user is ever deleted
+    parent = args.workdir or tempfile.gettempdir()
+    os.makedirs(parent, exist_ok=True)
+    workdir = tempfile.mkdtemp(prefix="ddi-eval-", dir=parent)
+    with open(os.path.join(workdir, MARKER), "w", encoding="utf-8") as f:
+        f.write("made by examples/eval/harness.py\n")
 
-    results = []
-    for task in tasks:
-        model = (
-            OpenAICompatibleModel(
-                args.base_url, args.model, api_key=args.api_key, thinking=args.thinking
-            )
-            if args.live
-            else ScriptedModel(task)
+    def make_model(task):
+        if not args.live:
+            return ScriptedModel(task)
+        return OpenAICompatibleModel(
+            args.base_url,
+            args.model,
+            api_key=args.api_key,
+            thinking=args.thinking,
+            seed=args.seed,
         )
-        results.append(run_task(task, model, workdir, args.pytest_arg))
 
     summary = {
         "mode": "live" if args.live else "dry-run",
+        **({} if args.live else {"note": DRY_RUN_NOTE}),
+        "started_at": datetime.datetime.now()
+        .astimezone()
+        .isoformat(timespec="seconds"),
         "model": args.model if args.live else None,
         "base_url": args.base_url if args.live else None,
+        "server": make_model(None).server_info() if args.live else None,
         "thinking": args.thinking if args.live else None,
-        "tasks": results,
-        "totals": {
-            "tasks": len(results),
-            "fixed": sum(r["fix_applied"] for r in results),
-            "tests_green": sum(r["tests_green"] for r in results),
-            "right_tools": sum(r["right_tools"] for r in results),
-            "tool_calls": sum(r["tool_calls"] for r in results),
-            "tool_calls_valid": sum(r["tool_calls_valid"] for r in results),
-        },
+        "temperature": TEMPERATURE if args.live else None,
+        "seed": args.seed if args.live else None,
+        "max_turns": MAX_TURNS,
+        "valid_call_rule": VALID_CALL_RULE,
+        "repo_commit": _repo_commit(),
+        "python": platform.python_version(),
+        "django": _django_version(),
+        "workdir": workdir,
+        "tasks": [],
+        "totals": None,
     }
-    for r in results:
-        print(
-            f"{r['task']:<11} fixed={r['fix_applied']!s:<5} "
-            f"queries {r['queries_before']}->{r['queries_after']} "
-            f"similar {r['similar_before']}->{r['similar_after']} "
-            f"calls {r['tool_calls_valid']}/{r['tool_calls']} valid "
-            f"right_tools={r['right_tools']} tests_green={r['tests_green']}"
-        )
-    t = summary["totals"]
+    prefix = f"[{DRY_RUN_NOTE}] " if not args.live else ""
+    results = summary["tasks"]
+    for task in tasks:
+        try:
+            result = run_task(task, make_model(task), workdir, args.pytest_arg)
+        except Exception as exc:  # recorded, and the other tasks still run
+            result = _failed_task(task, exc)
+        results.append(result)
+        summary["totals"] = _totals(results)
+        _write(args.out, summary)  # after each task: a failure keeps the rest
+        print(prefix + _line(result))
+    t = summary["totals"] or _totals(results)
     print(
-        f"total: {t['fixed']}/{t['tasks']} fixed, {t['tests_green']} green, "
+        f"{prefix}total: {t['fixed']}/{t['tasks']} fixed, {t['tests_green']} green, "
         f"{t['tool_calls_valid']}/{t['tool_calls']} valid tool calls"
     )
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2)
     return summary
+
+
+def _line(r):
+    if r.get("error"):
+        return f"{r['task']:<11} error: {r['error']}"
+    return (
+        f"{r['task']:<11} fixed={r['fix_applied']!s:<5} "
+        f"queries {r['queries_before']}->{r['queries_after']} "
+        f"similar {r['similar_before']}->{r['similar_after']} "
+        f"calls {r['tool_calls_valid']}/{r['tool_calls']} valid "
+        f"right_tools={r['right_tools']} tests_green={r['tests_green']}"
+        + (" TAMPERED" if r["tampered"] else "")
+    )
+
+
+def _totals(results):
+    return {
+        "tasks": len(results),
+        "fixed": sum(r["fix_applied"] for r in results),
+        "tests_green": sum(r["tests_green"] for r in results),
+        "right_tools": sum(r["right_tools"] for r in results),
+        "tampered": sum(r["tampered"] for r in results),
+        "errors": sum(bool(r.get("error")) for r in results),
+        "tool_calls": sum(r["tool_calls"] for r in results),
+        "tool_calls_valid": sum(r["tool_calls_valid"] for r in results),
+    }
+
+
+def _write(path, summary):
+    if not path:
+        return
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+    os.replace(tmp, path)
+
+
+def _repo_commit():
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (proc.stdout.strip() or None) if proc.returncode == 0 else None
+
+
+def _django_version():
+    try:
+        import django
+    except ImportError:
+        return None
+    return django.get_version()
 
 
 if __name__ == "__main__":
