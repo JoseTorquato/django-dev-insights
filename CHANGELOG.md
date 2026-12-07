@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/). Versions follow simple semantic versioning (major.minor.patch).
 
+## [Unreleased]
+
+### Added
+- **JSON report from the pytest plugin:** `pytest --dev-insights-report=PATH` writes, per test and per view, the metrics (queries, similar queries, template renders, slow and duplicate queries, DB time), every query grouped by signature with the SQL as executed and the project line that ran it (`where`), and the comparison with the baseline (`new`, `worse`, `better`, `same`). Works with pytest-xdist: the controller writes one report with the tests of every worker.
+- **JSON Lines request log:** the Django setting `DEV_INSIGHTS_LOG_FILE` (off by default) makes the middleware append one JSON line per request, with a simple size-based rotation (`DEV_INSIGHTS_LOG_MAX_BYTES`, default 5 MB, one `.1` backup).
+- Both files contain SQL with its parameters, which may include personal data: they are opt-in and local. See "Machine-readable measurements" in the README.
+
 ## [0.4.0] - 2026-11-25
 
 ### Upgrading from 0.3

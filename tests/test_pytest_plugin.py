@@ -318,7 +318,115 @@ def test_new_view_warn_from_ini(project, pytester):
     project().assert_outcomes(passed=3)
 
 
+# ---- JSON report (--dev-insights-report) ---------------------------------------
+
+
+def _report(project, name="report.json"):
+    with open(os.path.join(str(project.path), name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _n_plus_one_line():
+    return 1 + open(
+        os.path.join(PROJECT, "shop", "views.py")
+    ).read().splitlines().index(
+        '        titles.append(f"{book.title} by {book.author.name}")  # N+1 line'
+    )
+
+
+def test_report_has_queries_origin_and_comparison(project, monkeypatch):
+    project(UPDATE).assert_outcomes(passed=3)
+    monkeypatch.setenv("SHOP_N_PLUS_ONE", "1")
+    result = project("--dev-insights-report=out/report.json")
+    result.assert_outcomes(passed=2, failed=1)
+    result.stdout.fnmatch_lines(["*dev-insights: report written to out/report.json*"])
+    report = _report(project, "out/report.json")
+    assert report["version"] == 1
+    assert report["baseline_file"] == "dev_insights_baseline.json"
+    tests = {t["nodeid"]: t for t in report["tests"]}
+    # only tests that measured requests; the unmarked one is not there
+    assert sorted(tests) == [
+        "test_shop.py::test_books",
+        "test_shop.py::test_ping_twice",
+    ]
+    books = tests["test_shop.py::test_books"]
+    assert books["outcome"] == "failed"
+    (request,) = books["requests"]
+    assert request["view"] == "GET shop:books"
+    assert request["metrics"]["queries"] == 4
+    assert request["metrics"]["similar_queries"] == 3
+    assert request["metrics"]["templates"] == 4
+    comparison = request["comparison"]
+    assert comparison["status"] == "worse"
+    assert comparison["changes"]["queries"] == {"baseline": 1, "now": 4}
+    similar = request["similar"][0]
+    assert similar["count"] == 3 and '"shop_author"' in similar["signature"]
+    assert similar["where"] == "shop/views.py:%d" % _n_plus_one_line()
+    # every query, grouped by signature, with the SQL as executed
+    assert [q["count"] for q in request["queries"]] == [3, 1]
+    assert "= 1 LIMIT" in request["queries"][0]["example"]
+    assert request["queries"][1]["where"].startswith("shop/views.py:")
+    # per view: worst value and the tests that hit it
+    view = report["views"]["GET shop:books"]
+    assert view["max"]["queries"] == 4
+    assert view["tests"] == ["test_shop.py::test_books"]
+    assert view["comparison"]["status"] == "worse"
+    assert report["views"]["GET shop:ping"]["comparison"]["status"] == "same"
+
+
+def test_report_after_the_fix_shows_better(project, monkeypatch):
+    monkeypatch.setenv("SHOP_N_PLUS_ONE", "1")
+    project(UPDATE).assert_outcomes(passed=3)
+    monkeypatch.delenv("SHOP_N_PLUS_ONE")
+    project("-k", "test_books", "--dev-insights-report=r.json").assert_outcomes(
+        passed=1, deselected=2
+    )
+    request = _report(project, "r.json")["tests"][0]["requests"][0]
+    assert request["comparison"]["status"] == "better"
+    assert request["comparison"]["changes"]["similar_queries"] == {
+        "baseline": 3,
+        "now": 0,
+    }
+    assert request["similar"] == []
+
+
+def test_report_with_no_baseline_and_in_update_mode(project):
+    result = project("--dev-insights-new-view=warn", "--dev-insights-report=r.json")
+    result.assert_outcomes(passed=3)
+    assert _report(project, "r.json")["views"]["GET shop:books"]["comparison"] == {
+        "status": "new",
+        "baseline": None,
+        "changes": {},
+    }
+    project(UPDATE, "--dev-insights-report=r2.json").assert_outcomes(passed=3)
+    assert len(_report(project, "r2.json")["tests"]) == 2
+
+
+def test_no_report_without_the_option(project):
+    project(UPDATE).assert_outcomes(passed=3)
+    project().assert_outcomes(passed=3)
+    assert not any(
+        p.suffix == ".json" and p.name != "dev_insights_baseline.json"
+        for p in project.path.iterdir()
+    )
+
+
 # ---- pytest-xdist and pytest-django --------------------------------------------
+
+
+def test_xdist_report_has_every_worker(project, monkeypatch):
+    pytest.importorskip("xdist")
+    project(UPDATE).assert_outcomes(passed=3)
+    monkeypatch.setenv("SHOP_N_PLUS_ONE", "1")
+    result = project("-n", "2", "--dev-insights-report=r.json")
+    result.assert_outcomes(passed=2, failed=1)
+    report = _report(project, "r.json")
+    assert [t["nodeid"] for t in report["tests"]] == [
+        "test_shop.py::test_books",
+        "test_shop.py::test_ping_twice",
+    ]
+    similar = report["tests"][0]["requests"][0]["similar"][0]
+    assert similar["where"] == "shop/views.py:%d" % _n_plus_one_line()
 
 
 def test_xdist_improvements_reach_the_controller(project, monkeypatch):

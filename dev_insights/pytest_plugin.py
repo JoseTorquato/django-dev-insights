@@ -36,6 +36,15 @@ warns, with ``--dev-insights-new-view=warn``).
 The baseline keeps, per view, the highest value seen in the run. An update on
 a partial run (``-k``, ``-m``, node ids, ``-x``...) never lowers a view and
 never prunes: only a full run can tighten.
+
+    pytest --dev-insights-report=report.json      # machine-readable report
+
+writes, per test and per view, the metrics, every query (signature, count,
+example SQL and the project line that ran it), the similar (N+1) and slow
+queries, and the comparison with the baseline (see ``dev_insights.report``).
+It works with pytest-xdist: the controller writes one report for all workers.
+The SQL has its parameters, which may contain personal data: keep the file
+local.
 """
 
 import json
@@ -53,6 +62,7 @@ LABELS = {
 UPDATE_FLAG = "--dev-insights-update-baseline"
 PRUNE_FLAG = "--dev-insights-prune"
 NEW_VIEW_FLAG = "--dev-insights-new-view"
+REPORT_FLAG = "--dev-insights-report"
 
 
 # ---- pytest hooks ------------------------------------------------------------
@@ -79,6 +89,13 @@ def pytest_addoption(parser):
         metavar="PATH",
         help="baseline file (default: ini dev_insights_baseline, "
         f"or {DEFAULT_BASELINE})",
+    )
+    group.addoption(
+        REPORT_FLAG,
+        default=None,
+        metavar="PATH",
+        help="write a JSON report with every measured request (metrics, "
+        "queries with their origin, comparison with the baseline)",
     )
     group.addoption(
         NEW_VIEW_FLAG,
@@ -153,12 +170,12 @@ def pytest_runtest_makereport(item, call):
     if guard is None or call.when != "call":
         return
     report = outcome.get_result()
-    if not report.passed:
-        return
-    failures = guard.failures()
-    if failures:
-        report.outcome = "failed"
-        report.longrepr = "\n\n".join(failures)
+    if report.passed:
+        failures = guard.failures()
+        if failures:
+            report.outcome = "failed"
+            report.longrepr = "\n\n".join(failures)
+    guard.session.record_test(item.nodeid, report.outcome, guard.measurements)
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -170,6 +187,8 @@ def pytest_sessionfinish(session, exitstatus):
     workeroutput = getattr(session.config, "workeroutput", None)
     if workeroutput is not None:  # pytest-xdist worker: hand over to the controller
         workeroutput["dev_insights"] = state.export()
+    else:
+        state.write_report()
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
@@ -259,8 +278,11 @@ def _import_callable(dotted):
 
 
 class Measurement:
-    def __init__(self, view, metrics, templates):
+    def __init__(self, view, metrics, templates, entries=()):
         self.view = view
+        self.metrics = metrics
+        self.templates = templates
+        self.entries = list(entries)
         self.values = {
             "queries": metrics["query_count"],
             "similar_queries": metrics["similar_query_count"],
@@ -330,7 +352,12 @@ class Guard:
         view, start, templates_before = self._current
         self._current = None
         metrics = self._recorder.metrics(start)
-        measurement = Measurement(view, metrics, get_render_count() - templates_before)
+        measurement = Measurement(
+            view,
+            metrics,
+            get_render_count() - templates_before,
+            self._recorder.entries[start:] if self.session.report_path else (),
+        )
         self.measurements.append(measurement)
         self.session.observe(measurement, self.nodeid)
 
@@ -379,6 +406,9 @@ class Session:
         self.observed = {}  # view -> {metric: max value}
         self.new_views = {}  # view -> values, for --dev-insights-new-view=warn
         self.partial_reasons = set()
+        self.report_path = config.getoption(REPORT_FLAG, None)
+        self.report_tests = []  # one entry per test that measured requests
+        self.report_written = None
         if config.getoption("file_or_dir", None) and not self._args_are_testpaths():
             self.partial_reasons.add("specific paths or test ids were given")
         if config.getoption("lf", False) or config.getoption("failedfirst", False):
@@ -421,12 +451,47 @@ class Session:
         for k in METRICS:
             current[k] = max(current[k], int(values.get(k, 0)))
 
+    # JSON report (--dev-insights-report)
+    def record_test(self, nodeid, outcome, measurements):
+        if not self.report_path or not measurements:
+            return
+        from .report import request_entry
+
+        self.report_tests.append(
+            {
+                "nodeid": nodeid,
+                "outcome": outcome,
+                "requests": [
+                    request_entry(
+                        m.view,
+                        m.metrics,
+                        m.templates,
+                        m.entries,
+                        self.baseline.get(m.view),
+                    )
+                    for m in measurements
+                ],
+            }
+        )
+
+    def write_report(self):
+        if not self.report_path:
+            return
+        from .report import build_report, write_json
+
+        write_json(
+            self.report_path,
+            build_report(self.report_tests, self.baseline, self.display_path()),
+        )
+        self.report_written = self.report_path
+
     # xdist: worker -> controller
     def export(self):
         return {
             "observed": self.observed,
             "new_views": self.new_views,
             "partial_reasons": sorted(self.partial_reasons),
+            "report_tests": self.report_tests,
         }
 
     def merge(self, data):
@@ -435,6 +500,7 @@ class Session:
         for view, values in (data.get("new_views") or {}).items():
             self._take_max(self.new_views, view, values)
         self.partial_reasons.update(data.get("partial_reasons") or [])
+        self.report_tests.extend(data.get("report_tests") or [])
 
     def compare(self, m):
         base = self.baseline.get(m.view)
@@ -472,9 +538,11 @@ class Session:
 
     def finish(self):
         """Lines for the terminal summary; writes the file in update mode."""
-        if self.updating:
-            return self._write() if self.observed or self.pruning else []
         lines = []
+        if self.report_written:
+            lines.append(f"dev-insights: report written to {self.report_written}")
+        if self.updating:
+            return lines + (self._write() if self.observed or self.pruning else [])
         if self.new_views:
             lines.append(
                 f"dev-insights: {len(self.new_views)} view(s) have no baseline "

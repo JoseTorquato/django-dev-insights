@@ -402,6 +402,60 @@ jobs:
       - run: pytest
 ```
 
+## Machine-readable measurements (for tools and coding agents)
+
+Two opt-in files give other tools (a CI step, an editor, an agent) the queries that were **measured**, not guessed from the code.
+
+> **Personal data.** Both files contain SQL **with its parameters** (emails, names, ids…). They are written only when you ask, to a local path you choose, and never sent anywhere by this package. Keep them out of version control (`.gitignore`) and do not share them.
+
+### JSON report from pytest
+
+```bash
+pytest --dev-insights-report=dev_insights_report.json
+```
+
+Written once per run (with `pytest-xdist`, by the controller, with the tests of every worker), for the tests that use `@pytest.mark.dev_insights`:
+
+```json
+{
+  "version": 1,
+  "baseline_file": "dev_insights_baseline.json",
+  "tests": [{
+    "nodeid": "tests/test_books.py::test_book_list",
+    "outcome": "failed",
+    "requests": [{
+      "view": "GET shop:books",
+      "metrics": {"queries": 4, "similar_queries": 3, "templates": 4,
+                  "slow_queries": 0, "duplicate_queries": 0, "db_time_ms": 0.21},
+      "comparison": {"status": "worse",
+                     "baseline": {"queries": 1, "similar_queries": 0, "templates": 4},
+                     "changes": {"queries": {"baseline": 1, "now": 4}, "...": "..."}},
+      "similar": [{"signature": "SELECT ... WHERE \"shop_author\".\"id\" = ? LIMIT ?",
+                   "count": 3, "example": "SELECT ... = 1 LIMIT 21",
+                   "where": "shop/views.py:16", "origin": {"...": "..."}}],
+      "slow": [],
+      "queries": [{"signature": "...", "count": 3, "time_ms": 0.05,
+                   "example": "...", "where": "shop/views.py:16"}]
+    }]
+  }],
+  "views": {"GET shop:books": {"max": {"queries": 4, "...": 0},
+                              "tests": ["..."], "comparison": {"status": "worse"}}}
+}
+```
+
+- `comparison.status`: `new` (no baseline), `worse`, `better` or `same`, against the baseline file. The report is written in every mode, including `--dev-insights-update-baseline`.
+- `queries`: every query of the request, grouped by signature, most executed first, with the first SQL as executed and the project line that ran it (`where`, always with `/`).
+
+### JSON Lines request log from the dev server
+
+```python
+# settings.py (development only)
+DEV_INSIGHTS_LOG_FILE = BASE_DIR / ".dev_insights" / "requests.jsonl"
+DEV_INSIGHTS_LOG_MAX_BYTES = 5 * 1024 * 1024   # default; then rotated to requests.jsonl.1
+```
+
+Off by default, and meant for **one process, the dev server** (the write lock is per process: with several workers, e.g. gunicorn, the rotation can race). With it, the middleware (which only runs with `DEBUG = True`) appends one line per request: time, method, path, view, status, total time, queries, similar queries, slow queries, DB time, the similar and slow queries with `where`, and the template count when the template collector is on. When the next line would pass `DEV_INSIGHTS_LOG_MAX_BYTES`, the file becomes `requests.jsonl.1` (replacing the previous one) and a new file starts. If the file cannot be renamed (on Windows, while another program has it open), lines keep going to the current file and the rotation is retried on the next request: no line is lost. Origins in this log need `ENABLE_TRACEBACKS = True`, as in the text output.
+
 ### How it relates to other tools
 
 - **`assertNumQueries` (Django) and `django_assert_num_queries` / `django_assert_max_num_queries` (pytest-django)** check one block against a number you write by hand in each test. The guard keeps the numbers in one generated file, per view, plus similar queries and template renders, and lets them go down without editing tests.
