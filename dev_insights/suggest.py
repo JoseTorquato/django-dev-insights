@@ -110,7 +110,11 @@ def _m2m_candidates(models, table, column):
     found = []
     for model in models:
         for field in model._meta.get_fields():
-            if not (field.many_to_many and getattr(field, "concrete", False)):
+            # the field declared on the model (not the reverse ManyToManyRel);
+            # not "concrete": Django 6 says an M2M field is not concrete
+            if not field.many_to_many or field.auto_created:
+                continue
+            if not hasattr(field, "m2m_db_table"):
                 continue
             if field.m2m_db_table() != table:
                 continue
