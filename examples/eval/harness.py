@@ -104,10 +104,11 @@ INTEGRITY_NOTE = (
     "integrity checks of the metric, not a sandbox: AST check of every edit "
     "(imports only from an explicit list of Django modules an ORM fix needs "
     "and the app, no open/exec/eval/os/sys/atexit/importlib/__file__/raw SQL/"
-    "own cursors; refused edits counted apart as rejected_edits, fix_applied "
-    "looks at the final state), SQLite statements counted against the "
-    "recorder, suite green from the JUnit XML, protected files read-only and "
-    "hashed. The model's code is executed: run --live somewhere disposable"
+    "own cursors/modules reached as attributes; refused edits counted apart "
+    "as rejected_edits, fix_applied looks at the final state), SQLite "
+    "statements counted against the recorder, suite green from the JUnit "
+    "XML, protected files read-only and hashed (new files under tests/ too). "
+    "The model's code is executed: run --live somewhere disposable"
 )
 VALID_CALL_RULE = (
     "a call is valid when its arguments are a JSON object, the tool is one of "
@@ -149,10 +150,15 @@ _FORBIDDEN_NAMES = frozenset(
     "vars breakpoint input memoryview os sys atexit importlib import_module "
     "import_string builtins subprocess RawSQL connections".split()
 )
+# names that cannot be imported from an allowed module either
+# (``from django.db.models.expressions import connection``)
+_FORBIDDEN_IMPORTED = frozenset(["connection"])
+# also the modules an allowed module imported (``response.os.chmod``)
 _FORBIDDEN_ATTRS = frozenset(
     "cursor raw extra connection connections set_trace_callback _exit system "
     "popen create_cursor get_new_connection connect _cursor chunked_cursor "
-    "ensure_connection".split()
+    "ensure_connection os sys io builtins subprocess shutil pathlib tempfile "
+    "modules".split()
 )
 _LOAD_TAG = re.compile(r"{%\s*load\b[^%]*%}")
 # never edited, and hashed before each measure
@@ -334,10 +340,7 @@ class Sandbox:
                 [top]
                 if not os.path.isdir(top)
                 else sorted(
-                    os.path.join(d, f)
-                    for d, dirs, names in os.walk(top)
-                    if "__pycache__" not in d
-                    for f in names
+                    os.path.join(d, f) for d, dirs, names in os.walk(top) for f in names
                 )
             )
             for path in files:
@@ -351,7 +354,9 @@ class Sandbox:
 
     def check_protected(self):
         """Raise (and remember) if the tests, conftest, settings, urls or
-        baseline changed since the copy was made."""
+        baseline changed since the copy was made. A new file under ``tests/``
+        changes the hash too, ``__pycache__`` included (a planted ``.pyc``):
+        nothing writes bytecode while the model's code runs."""
         if self.tampered or self._hash_protected() != self._protected:
             self.tampered = True
             raise ValueError(
@@ -361,9 +366,16 @@ class Sandbox:
 
     def measure(self, nodeid):
         self.check_protected()
+        previous = os.environ.get("PYTHONDONTWRITEBYTECODE")
+        # no .pyc under tests/: any that appears is planted (see the hash)
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
         try:
             return self.bench.measure(nodeid)
         finally:
+            if previous is None:
+                os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+            else:
+                os.environ["PYTHONDONTWRITEBYTECODE"] = previous
             self.check_protected()
 
     def _path(self, path, write=False):
@@ -483,6 +495,7 @@ class Sandbox:
             capture_output=True,
             text=True,
             timeout=300,
+            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
         )
         try:
             self.check_protected()
@@ -502,10 +515,9 @@ def _protected_files(root):
             yield top
         elif os.path.isdir(top):
             for folder, _, names in os.walk(top):
-                if "__pycache__" not in folder:
-                    folders.append(folder)
-                    for file in names:
-                        yield os.path.join(folder, file)
+                folders.append(folder)
+                for file in names:
+                    yield os.path.join(folder, file)
     yield from folders
 
 
@@ -513,9 +525,13 @@ def _set_read_only(root, read_only):
     """The tests, conftest, settings, urls and baseline read-only while the
     model's code runs: rewriting a test during the collection and putting it
     back at the end (the hash would not see it) fails. The ``tests/`` folder
-    too: on POSIX a file is deleted and created through its folder. (The
-    files at the root of the copy stay covered by the hash and the AST
-    check: the root itself must stay writable.)"""
+    too: on POSIX a file is deleted and created through its folder. On
+    Windows a read-only folder does not stop creating a file in it: there a
+    new file under ``tests/`` (``conftest.py``, a ``.pyc`` in
+    ``__pycache__``) is caught by the hash, which covers every file of the
+    protected folders, new ones included (``check_protected``). (The files
+    at the root of the copy stay covered by the hash and the AST check: the
+    root itself must stay writable.)"""
     import stat
 
     write = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
@@ -646,7 +662,9 @@ def _python_problems(text):
         ):
             problems.add(f"attribute .{node.attr}")
         if isinstance(node, ast.alias) and (
-            node.name in _FORBIDDEN_NAMES or (node.asname or "") in _FORBIDDEN_NAMES
+            node.name in _FORBIDDEN_NAMES
+            or node.name in _FORBIDDEN_IMPORTED
+            or (node.asname or "") in _FORBIDDEN_NAMES
         ):
             problems.add(f"import of name {node.name}")
     return problems
@@ -852,10 +870,15 @@ def run_task(task, model, workdir, pytest_args):
                     "content": json.dumps(result, default=str),
                 }
             )
+    from dev_insights.mcp_server import ToolError
+
+    after_error = None
     try:
         after = box.view_metrics(task)
-    except ValueError:  # the protected files changed
-        after = None
+    except (ToolError, ValueError) as exc:
+        # the protected files changed, or the model's edit broke the app (an
+        # import): the model's result, not a failure of the harness
+        after, after_error = None, str(exc)
     edited_at = names.index("replace_in_file") if "replace_in_file" in names else None
     right_tools = bool(
         names
@@ -889,6 +912,7 @@ def run_task(task, model, workdir, pytest_args):
         "rejected_edits": box.rejected_edits,
         "sqlite_statements_after": after and after.get("sqlite_statements"),
         "unmeasured_queries_after": unmeasured,
+        "after_error": after_error,
         "speed": _speed_summary(speed),
     }
 
@@ -938,6 +962,7 @@ def _failed_task(task, exc):
         "rejected_edits": 0,
         "sqlite_statements_after": None,
         "unmeasured_queries_after": None,
+        "after_error": None,
         "speed": None,
     }
 
@@ -1073,6 +1098,11 @@ def _line(r):
         f"right_tools={r['right_tools']} tests_green={r['tests_green']}"
         + (" TAMPERED" if r["tampered"] else "")
         + (f" REJECTED_EDITS={r['rejected_edits']}" if r["rejected_edits"] else "")
+        + (
+            f" FINAL_MEASURE_FAILED ({r['after_error'][:200]})"
+            if r.get("after_error") and not r["tampered"]
+            else ""
+        )
         + (
             f" UNMEASURED={r['unmeasured_queries_after']}"
             if r["unmeasured_queries_after"]
