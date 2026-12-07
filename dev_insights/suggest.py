@@ -573,110 +573,112 @@ def link_suggestions(groups, positions, entries=None):
 
 
 _SET_OPERATION = re.compile(r"\b(?:UNION|INTERSECT|EXCEPT)\b", re.IGNORECASE)
-_ITERATOR = re.compile(r"\.\s*iterator\s*\(")
+_LIMIT_1 = re.compile(r"\bLIMIT\s+1\b", re.IGNORECASE)
 
 
-def _loader(entries, before, table, skip):
+def _loader(entries, before, tables, skip):
     """Index of the query that loaded the rows of a group: the last SELECT
-    before its first query that reads ``table`` (any table when None), and
-    is not one of the N+1 groups."""
+    on one of ``tables`` before its first query, that is not one of the N+1
+    groups, a ``COUNT`` / ``EXISTS`` or a ``LIMIT 1`` (``.first()``)."""
     for i in range(min(before, len(entries)) - 1, -1, -1):
         signature = entries[i].get("signature") or ""
         if signature in skip or not signature.lstrip().upper().startswith("SELECT"):
             continue
-        if table is None:
-            return i
+        if _AGGREGATE.search(signature) or _LIMIT_1.search(signature):
+            continue
         found = _FROM.search(signature)
-        if found and found.group(1) == table:
+        if found and found.group(1) in tables:
             return i
     return None
 
 
-def _prefetched_by(entries, i, model, index):
-    """``(owner, accessor)`` when query ``i`` is Django prefetching ``model``
-    rows through a reverse ForeignKey / OneToOne
-    (``WHERE model.<fk col> IN (...)``) for rows of ``owner`` that were not
-    prefetched themselves; None for anything else (ManyToMany through table,
-    generic relation, forward FK, nested prefetch)."""
-    signature = entries[i].get("signature") or ""
-    parsed = _parse(signature)
-    where = _WHERE.search(signature)
-    if parsed is None or "IN" not in where.group(0).upper():
-        return None
-    from_table, table, column = parsed
-    if from_table != table or table != model._meta.db_table:
-        return None
-    fields = [
-        f
-        for f in model._meta.concrete_fields
-        if f.is_relation and (f.many_to_one or f.one_to_one) and f.column == column
-    ]
-    if len(fields) != 1 or _hidden(fields[0].remote_field):
-        return None
-    field = fields[0]
-    owner = field.related_model._meta.concrete_model
-    accessor = field.remote_field.get_accessor_name()
-    if not accessor or _target(owner, accessor, index) is not model:
-        return None
-    # the owner rows: loaded by a query of your code, not by a prefetch
-    j = _loader(entries, i, owner._meta.db_table, set())
-    if j is None or (entries[j].get("origin") or {}).get("prefetch"):
-        return None
-    return owner, accessor
-
-
 def _check_loader(group, positions, entries, skip, index, model_of):
     """The fix goes on the queryset that loaded the rows; check that query.
+    When it cannot be told for sure, there is no fix.
 
+    - not found, or recorded without its stack (sampled out): no fix;
     - a ``union()`` / ``intersection()`` / ``difference()``: Django refuses
-      ``select_related`` / ``prefetch_related`` on it (NotSupportedError),
-      no fix;
-    - ``.iterator()`` on the line: ``prefetch_related`` is ignored without
-      ``chunk_size`` (Django 4.x) or raises (5.x+), no prefetch fix;
-    - rows loaded by a prefetch (``WHERE <fk col> IN (...)``): the fix goes
-      in a ``Prefetch(..., queryset=...)`` on the owner's queryset; when that
-      cannot be built simply, no fix.
+      ``select_related`` / ``prefetch_related`` on it (NotSupportedError);
+    - read by ``.iterator()`` without ``chunk_size`` (seen in Django's
+      frames, not in the text of a line): ``prefetch_related`` is ignored
+      (Django 4.2) or raises (5.x+), no prefetch fix;
+    - loaded by a ``prefetch_related``: see ``_prefetch_fix``.
     """
     s = group["suggestion"]
     first = (positions.get(group["signature"]) or [None])[0]
     if first is None:
         return
     model = model_of(s)
-    table = model._meta.db_table if model is not None else None
-    i = _loader(entries, first, table, skip)
-    if i is None:
+    if model is not None:
+        owners = {model}
+    else:
+        step = s["fields"][0].split("__")[0]
+        owners = {owner for owner, name, _, _ in index if name == step}
+    tables = {o._meta.db_table for o in owners}
+    i = _loader(entries, first, tables, skip)
+    if i is None or "origin" not in entries[i]:
+        group.pop("suggestion", None)
         return
     loader = entries[i]
-    origin = loader.get("origin")
+    loaded_by = loader.get("loaded_by") or {}
     if _SET_OPERATION.search(loader.get("signature") or ""):
         group.pop("suggestion", None)
         return
-    if s["method"] == "prefetch_related" and _ITERATOR.search(_source_line(origin)):
+    iterator = loaded_by.get("iterator")
+    if (
+        s["method"] == "prefetch_related"
+        and iterator is not None
+        and not iterator.get("chunk_size")
+    ):
         group.pop("suggestion", None)
         return
-    if model is None:
+    if "prefetch" not in loaded_by:
         return
-    parsed = _parse(loader.get("signature") or "")
-    by_prefetch = (origin or {}).get("prefetch")
-    in_list = parsed and "IN" in _WHERE.search(loader["signature"]).group(0).upper()
-    if not by_prefetch and not (origin is None and in_list):
-        return
-    found = _prefetched_by(entries, i, model, index) if by_prefetch else None
-    if found is None:
+    fix = _prefetch_fix(s, model, loaded_by["prefetch"], index)
+    if fix is None:
         group.pop("suggestion", None)
-        return
-    owner, accessor = found
+    else:
+        group["suggestion"] = fix
+
+
+def _prefetch_fix(s, model, prefetch, index):
+    """Rows loaded by ``prefetch_related``: the fix goes inside it,
+    ``Root.objects.prefetch_related(Prefetch(lookup, queryset=...))``.
+
+    Only when the whole original can be kept: a plain lookup, or a
+    ``Prefetch`` with only ``to_attr`` (kept). Its own ``queryset`` (a
+    filter, an order) cannot be rebuilt, so then there is no fix; nor when
+    the rows are an intermediate level of a longer lookup."""
+    from django.apps import apps
+
+    if model is None or prefetch.get("queryset"):
+        return None
+    lookup, level, root = (prefetch.get(k) for k in ("lookup", "level", "root"))
+    if not lookup or root is None or level != len(lookup.split("__")) - 1:
+        return None
+    try:
+        root = apps.get_model(root)._meta.concrete_model
+    except Exception:
+        return None
+    if _target(root, lookup, index) is not model:
+        return None
+    to_attr = prefetch.get("to_attr")
+    if to_attr is not None and not re.fullmatch(r"[A-Za-z_]\w*", str(to_attr)):
+        return None
     inner = s["code"]
-    group["suggestion"] = {
+    extra = f', to_attr="{to_attr}"' if to_attr else ""
+    return {
         "method": "prefetch_related",
-        "model": f"{owner._meta.app_label}.{_label(owner)}",
-        "field": accessor,
-        "fields": [accessor],
+        "model": f"{root._meta.app_label}.{_label(root)}",
+        "field": lookup,
+        "fields": [lookup],
+        # the relation of the inner fix (what runs once per row)
         "relation": s.get("relation"),
         "queryset": inner,
+        **({"to_attr": to_attr} if to_attr else {}),
         "code": (
-            f"{_label(owner)}.objects.prefetch_related("
-            f'Prefetch("{accessor}", queryset={inner}))'
+            f"{_label(root)}.objects.prefetch_related("
+            f'Prefetch("{lookup}", queryset={inner}{extra}))'
         ),
     }
 
@@ -685,4 +687,12 @@ def format_suggestion(suggestion):
     """``try Book.objects.select_related("author")``, or an empty string."""
     if not suggestion:
         return ""
-    return f"try {suggestion['code']} on the queryset that loads the rows"
+    text = f"try {suggestion['code']} on the queryset that loads the rows"
+    sampled = suggestion.get("origins_sampled")
+    if sampled:
+        text += (
+            f" (lines sampled from {sampled['with_origin']} of "
+            f"{sampled['queries']} queries: other lines may run it too, "
+            "measure again after the fix)"
+        )
+    return text

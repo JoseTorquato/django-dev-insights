@@ -597,7 +597,8 @@ def test_origins_are_sampled_per_signature_and_still_suggest():
         run()
     group = [e for e in rec.entries if '"testapp_author"' in e["sql"]]
     assert len(group) > 50
-    assert sum("origin" in e for e in group) == 50
+    # the first 50, then the 64th
+    assert sum(bool(e.get("origin")) for e in group) == 51
     s = summarize(rec.entries, 100)["similar_sqls"][0]["suggestion"]
     assert s["code"] == 'Book.objects.select_related("author")'
 
@@ -668,13 +669,22 @@ def test_rows_from_a_prefetch_get_a_prefetch_with_a_queryset():
     assert (count(run), count(lambda: run(fixed))) == (5, 2)
 
 
-def test_rows_from_a_many_to_many_prefetch_get_no_suggestion():
-    def run():
-        for tag in Tag.objects.prefetch_related("books").order_by("id"):
-            for book in tag.books.all():
-                book.author.name
+def test_rows_from_a_many_to_many_prefetch_get_a_prefetch_with_a_queryset():
+    from django.db.models import Prefetch
 
-    assert suggestions(run) == [None]
+    def run(qs=Tag.objects.prefetch_related("books")):
+        return [b.author.name for tag in qs.order_by("id") for b in tag.books.all()]
+
+    (s,) = suggestions(run)
+    assert s["code"] == (
+        'Tag.objects.prefetch_related(Prefetch("books", '
+        'queryset=Book.objects.select_related("author")))'
+    )
+    fixed = Tag.objects.prefetch_related(
+        Prefetch("books", queryset=Book.objects.select_related("author"))
+    )
+    assert run(fixed) == run()
+    assert count(lambda: run(fixed)) == 2 < count(run)
 
 
 def test_rows_filtered_by_a_list_of_ids_keep_select_related():
@@ -689,9 +699,220 @@ def test_rows_filtered_by_a_list_of_ids_keep_select_related():
     assert (count(run), count(lambda: run(fixed))) == (5, 2)
 
 
-def test_origin_marks_the_queries_run_by_a_prefetch():
+def test_recorder_marks_the_queries_run_by_a_prefetch_or_an_iterator():
+    from django.db.models import Prefetch
+
     with QueryRecorder() as rec:
         list(Author.objects.prefetch_related("book_set"))
-    first, second = rec.entries
-    assert "prefetch" not in first["origin"]
-    assert second["origin"]["prefetch"] is True
+        list(Author.objects.prefetch_related(Prefetch("book_set", to_attr="books")))
+        it = Author.objects.order_by("id").iterator()
+        list(it)
+        list(Author.objects.iterator(chunk_size=100))
+    plain, prefetch, _, with_to_attr, no_chunk, chunk = rec.entries
+    assert "loaded_by" not in plain
+    assert prefetch["loaded_by"]["prefetch"] == {
+        "level": 0,
+        "lookup": "book_set",
+        "to_attr": None,
+        "queryset": False,
+        "root": "testapp.Author",
+    }
+    assert with_to_attr["loaded_by"]["prefetch"]["to_attr"] == "books"
+    assert no_chunk["loaded_by"] == {"iterator": {"chunk_size": None}}
+    assert chunk["loaded_by"] == {"iterator": {"chunk_size": 100}}
+
+
+# ---- review round 5: Prefetch arguments, sampled origins ----------------------------
+
+
+def test_prefetch_with_to_attr_keeps_it():
+    from django.db.models import Prefetch
+
+    lookup = Prefetch("reviews_written", to_attr="written")
+
+    def run(qs=Author.objects.prefetch_related(lookup)):
+        return [r.editor.name for a in qs.order_by("id") for r in a.written]
+
+    (s,) = suggestions(run)
+    assert s["code"] == (
+        'Author.objects.prefetch_related(Prefetch("reviews_written", '
+        'queryset=Review.objects.select_related("editor"), to_attr="written"))'
+    )
+    assert s["to_attr"] == "written"
+    fixed = Author.objects.prefetch_related(
+        Prefetch(
+            "reviews_written",
+            queryset=Review.objects.select_related("editor"),
+            to_attr="written",
+        )
+    )
+    assert run(fixed) == run()
+    assert (count(run), count(lambda: run(fixed))) == (5, 2)
+
+
+def test_prefetch_with_its_own_queryset_gets_no_suggestion():
+    from django.db.models import Prefetch
+
+    lookup = Prefetch(
+        "reviews_written", queryset=Review.objects.order_by("-id"), to_attr="written"
+    )
+
+    def run():
+        return [
+            r.editor.name
+            for a in Author.objects.prefetch_related(lookup).order_by("id")
+            for r in a.written
+        ]
+
+    assert suggestions(run) == [None]
+
+
+def _many_books(n):
+    author = Author.objects.first()
+    for i in range(n - Book.objects.count()):
+        Book.objects.create(title=f"extra {i}", author=author)
+
+
+def test_a_line_that_shows_up_after_the_sample_is_still_seen():
+    _many_books(70)
+
+    def run():
+        for i, book in enumerate(Book.objects.order_by("id")):
+            if i < 55:
+                book.author.name
+            else:
+                Author.objects.get(pk=book.author_id).name
+
+    # the 64th query comes from the get(): not every line names the relation
+    assert suggestions(run) == [None]
+
+
+def test_a_sampled_group_says_other_lines_may_run_it():
+    _many_books(70)
+
+    def run():
+        for book in Book.objects.order_by("id"):
+            book.author.name
+
+    with QueryRecorder() as rec:
+        run()
+    (group,) = rec.metrics()["similar_sqls"]
+    s = group["suggestion"]
+    assert s["code"] == 'Book.objects.select_related("author")'
+    assert s["origins_sampled"] == {"queries": 70, "with_origin": 51}
+    text = format_suggestion(s)
+    assert "51 of 70 queries" in text and "measure again" in text
+
+
+def test_a_small_group_is_not_marked_as_sampled():
+    def run():
+        for book in Book.objects.order_by("id"):
+            book.author.name
+
+    (s,) = suggestions(run)
+    assert "origins_sampled" not in s
+
+
+# ---- review round 5 (Revisor): the loader seen in Django's frames -----------------
+
+
+def test_iterator_on_another_line_gets_no_prefetch():
+    def run():
+        it = Author.objects.order_by("id").iterator()
+        for author in it:
+            list(author.book_set.all())
+
+    assert suggestions(run) == [None]
+
+
+def test_iterator_with_chunk_size_gets_the_prefetch():
+    def run(qs=Author.objects):
+        for author in qs.order_by("id").iterator(chunk_size=100):
+            list(author.book_set.all())
+
+    (s,) = suggestions(run)
+    assert s["code"] == 'Author.objects.prefetch_related("book_set")'
+    fixed = Author.objects.prefetch_related("book_set")
+    assert (count(run), count(lambda: run(fixed))) == (4, 2)
+
+
+def test_union_with_another_query_before_the_loop_gets_no_suggestion():
+    from django.db import NotSupportedError
+
+    for book in Book.objects.all():
+        Box.objects.create(item=book)
+
+    def union():
+        return Box.objects.filter(id__lte=2).union(Box.objects.filter(id__gt=2))
+
+    def run():
+        rows = list(union())
+        list(Author.objects.filter(name="nobody"))
+        return sorted(box.item.title for box in rows)
+
+    assert suggestions(run) == [None]
+    with pytest.raises(NotSupportedError):
+        list(union().select_related("item"))
+
+
+def test_prefetch_with_a_filter_of_the_user_gets_no_suggestion():
+    from django.db.models import Prefetch
+
+    ids = list(Author.objects.values_list("id", flat=True))
+    reviews = Review.objects.filter(editor_id__in=ids)
+
+    def run():
+        qs = Author.objects.prefetch_related(Prefetch("reviews_written", reviews))
+        return [r.editor.name for a in qs for r in a.reviews_written.all()]
+
+    assert suggestions(run) == [None]
+
+
+def test_prefetch_with_an_order_of_the_user_gets_no_suggestion():
+    from django.db.models import Prefetch
+
+    reviews = Review.objects.order_by("-id")
+
+    def run():
+        qs = Author.objects.prefetch_related(Prefetch("reviews_written", reviews))
+        return [r.editor.name for a in qs for r in a.reviews_written.all()]
+
+    assert suggestions(run) == [None]
+
+
+def test_prefetch_owner_is_the_queryset_that_ran_it():
+    from django.db.models import Prefetch
+
+    def run(qs=None):
+        list(Author.objects.filter(name="nobody"))  # an unrelated Author query
+        qs = qs or Book.objects.select_related("author").prefetch_related(
+            "author__reviews_written"
+        )
+        return [
+            r.editor.name
+            for b in qs.order_by("id")
+            for r in b.author.reviews_written.all()
+        ]
+
+    (s,) = suggestions(run)
+    assert s["code"] == (
+        'Book.objects.prefetch_related(Prefetch("author__reviews_written", '
+        'queryset=Review.objects.select_related("editor")))'
+    )
+    fixed = Book.objects.select_related("author").prefetch_related(
+        Prefetch(
+            "author__reviews_written", queryset=Review.objects.select_related("editor")
+        )
+    )
+    assert run(fixed) == run()
+    assert count(lambda: run(fixed)) < count(run)
+
+
+def test_rows_loaded_before_the_recording_get_no_suggestion():
+    books = list(Book.objects.order_by("id"))
+
+    def run():
+        for book in books:
+            book.author.name
+
+    assert suggestions(run) == [None]

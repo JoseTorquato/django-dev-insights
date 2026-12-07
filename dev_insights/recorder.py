@@ -30,7 +30,7 @@ from django.db import connections
 
 from .analysis import summarize
 from .signature import sql_signature
-from .trace import capture_origin
+from .trace import capture_context
 
 
 def _display_sql(context, sql, params):
@@ -50,6 +50,7 @@ class QueryRecorder:
         self.origins_per_signature = origins_per_signature
         self.entries = []
         self._origins_taken = {}
+        self._seen = {}
         self._stack = None
 
     def _aliases(self):
@@ -84,11 +85,16 @@ class QueryRecorder:
             "alias": getattr(context.get("connection"), "alias", None),
         }
         if self.capture_origins:
+            seen = self._seen[signature] = self._seen.get(signature, 0) + 1
             taken = self._origins_taken.get(signature, 0)
             limit = self.origins_per_signature
-            if limit is None or taken < limit:
+            # the first ``limit`` executions, then the 64th, 128th, 256th...:
+            # a line that only shows up late is still seen, for a few walks
+            if limit is None or taken < limit or seen & (seen - 1) == 0:
                 self._origins_taken[signature] = taken + 1
-                entry["origin"] = capture_origin()
+                entry["origin"], loaded_by = capture_context()
+                if loaded_by:
+                    entry["loaded_by"] = loaded_by
         self.entries.append(entry)
 
     def mark(self, new_origins=False):
@@ -97,6 +103,7 @@ class QueryRecorder:
         block (one request) gets its own origins."""
         if new_origins:
             self._origins_taken = {}
+            self._seen = {}
         return len(self.entries)
 
     def metrics(self, start=0, end=None, slow_threshold_ms=None):

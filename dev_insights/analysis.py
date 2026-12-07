@@ -98,6 +98,16 @@ def summarize(entries, slow_threshold_ms):
     for i, entry in enumerate(entries):
         positions.setdefault(entry["signature"], []).append(i)
     link_suggestions(similar_sqls, positions, entries)
+    # the origins are sampled: say so, other lines may run the query too
+    groups = _group(entries, "signature")
+    for item in similar_sqls:
+        group = groups[item["signature"]]
+        with_origin = sum(1 for e in group if e.get("origin"))
+        if item.get("suggestion") and with_origin < len(group):
+            item["suggestion"]["origins_sampled"] = {
+                "queries": len(group),
+                "with_origin": with_origin,
+            }
     # most repeated first: that is the one worth looking at
     similar_sqls.sort(key=lambda item: -item["count"])
 
