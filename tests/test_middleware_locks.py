@@ -52,13 +52,17 @@ def test_request_log_is_created_once_under_concurrent_requests(tmp_path, monkeyp
 
     monkeypatch.setattr(report, "RequestLog", SlowRequestLog)
     monkeypatch.setattr(mw, "_request_logs", {})
-    with override_settings(DEBUG=True, DEV_INSIGHTS_LOG_FILE=str(tmp_path / "requests.jsonl")):
+    with override_settings(
+        DEBUG=True, DEV_INSIGHTS_LOG_FILE=str(tmp_path / "requests.jsonl")
+    ):
         logs = _at_once(mw._request_log)
     assert len(created) == 1
     assert all(log is logs[0] for log in logs)
 
 
-def test_json_logger_handler_is_added_once_under_concurrent_requests(tmp_path, monkeypatch):
+def test_json_logger_handler_is_added_once_under_concurrent_requests(
+    tmp_path, monkeypatch
+):
     import dev_insights.middleware as mw
 
     name = "dev_insights_test_lock"
