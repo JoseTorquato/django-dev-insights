@@ -165,6 +165,97 @@ def _source_line(origin):
     return linecache.getline(origin["file"], origin["line"]) or ""
 
 
+# ``a.b.c`` attribute chains on a line of code
+_CHAIN = re.compile(r"[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)+")
+# manager / queryset methods that always run their own query: a prefetch
+# would not be used by them (author.book_set.filter(...) after
+# prefetch_related("book_set") still queries, one more time)
+_QUERYING = frozenset(
+    "filter exclude first last get latest earliest order_by values values_list "
+    "count exists aggregate annotate distinct reverse in_bulk iterator only "
+    "defer select_related prefetch_related extra raw get_or_create create "
+    "update delete union intersection difference".split()
+)
+
+
+def _relation_index(models):
+    """Every relation by attribute name: ``[(owner, name, target, many)]``.
+
+    ``owner.<name>`` leads to ``target``; ``many`` when it is a manager
+    (reverse FK, ManyToMany) rather than one object."""
+    index = []
+    for model in models:
+        for field in model._meta.get_fields():
+            if not field.is_relation or field.related_model is None:
+                continue
+            target = field.related_model._meta.concrete_model
+            if field.auto_created and not getattr(field, "concrete", False):
+                # reverse side: the accessor on this model
+                if _hidden(field):
+                    continue
+                name = field.get_accessor_name()
+                many = field.one_to_many or field.many_to_many
+            elif field.many_to_many:
+                name, many = field.name, True
+            elif field.many_to_one or field.one_to_one:
+                name, many = field.name, False
+            else:
+                continue  # GenericForeignKey and friends
+            if name:
+                index.append((model._meta.concrete_model, name, target, many))
+    return index
+
+
+def _resolve(candidate, chain, position, index):
+    """The fix for ``candidate`` named at ``chain[position]``, walking back
+    the relations before it (``note.article.author`` -> ``article__author``
+    on Note). None if a step before it is not a relation that leads there."""
+    model, name, method, relation = candidate
+    path = [name]
+    many = method == "prefetch_related"
+    current = model._meta.concrete_model if model is not None else None
+    for attr in reversed(chain[1:position]):
+        if current is None:
+            return None
+        owners = {
+            owner
+            for owner, rel_name, target, rel_many in index
+            if rel_name == attr and target is current
+        }
+        steps = {
+            rel_many
+            for owner, rel_name, target, rel_many in index
+            if rel_name == attr and target is current
+        }
+        if len(owners) != 1 or len(steps) != 1:
+            return None  # not a relation, or ambiguous: do not guess
+        current = owners.pop()
+        many = many or steps.pop()
+        path.insert(0, attr)
+    method = "prefetch_related" if many else "select_related"
+    return (current if position > 1 else model, "__".join(path), method, relation)
+
+
+def _named_on_line(candidates, line, index):
+    """Resolutions of the candidates the line names (a list), or None when
+    the line uses a prefetch candidate with a querying method."""
+    found = []
+    for chain_text in _CHAIN.findall(line):
+        chain = [part.strip() for part in chain_text.split(".")]
+        for position in range(1, len(chain)):
+            for candidate in candidates:
+                if chain[position] != candidate[1]:
+                    continue
+                after = chain[position + 1] if position + 1 < len(chain) else ""
+                resolved = _resolve(candidate, chain, position, index)
+                if resolved is None:
+                    continue
+                if resolved[2] == "prefetch_related" and after in _QUERYING:
+                    return None  # .filter() / .first()...: prefetch would not help
+                found.append(resolved)
+    return list(dict.fromkeys(found))
+
+
 def _agree(candidates):
     """One answer for several candidates, if they all mean the same fix.
 
@@ -183,27 +274,58 @@ def _agree(candidates):
     return (None, field, method, relations.pop() if len(relations) == 1 else None)
 
 
-def _pick(candidates, origin):
+def _pick(candidates, origins, index):
+    """Every origin line must name a relation; their fixes are merged.
+
+    One group can come from several lines (a serializer that reads
+    ``a.writer`` and ``a.editor``, two FKs to the same table): the fix covers
+    all of them, ``select_related("writer", "editor")``, or there is none."""
     unique = list(dict.fromkeys(candidates))
-    # always: the line that ran the query must follow the relation by name
-    line = _source_line(origin)
-    if not line:
-        return None
-    named = [c for c in unique if re.search(rf"\.{re.escape(c[1])}\b", line)]
-    return _agree(named)
+    picks = []
+    for origin in origins:
+        line = _source_line(origin)
+        if not line:
+            return None
+        named = _named_on_line(unique, line, index)
+        if not named:
+            return None  # this line names no relation: the fix would not cover it
+        picks.extend(named)
+    picks = list(dict.fromkeys(picks))
+    relations = {p[3] for p in picks}
+    relation = relations.pop() if len(relations) == 1 else None
+    # one model, one method: every named field in one call
+    if len({p[0] for p in picks}) == 1 and len({p[2] for p in picks}) == 1:
+        fields = list(dict.fromkeys(p[1] for p in picks))
+        return (picks[0][0], fields, picks[0][2], relation)
+    # several models, the same fix (two models with an "author" FK)
+    agreed = _agree(picks)
+    if agreed is not None:
+        return (None, [agreed[1]], agreed[2], relation)
+    return None
 
 
-def suggest(signature, origin=None):
+_PREFETCH_UNSAFE = re.compile(r"\bWHERE\b.*\bAND\b|\bLIMIT\b", re.IGNORECASE | re.S)
+
+
+def suggest(signature, origin=None, origins=None):
     """A fix for an N+1 group, or None when it cannot be told for sure.
 
-    ``origin`` (optional, ``{"file", "line", "func"}``) is only used to choose
-    between several relations that would run the same query: the one whose
-    name appears as ``.name`` on that line.
+    ``origins`` (or a single ``origin``): the distinct lines of your code that
+    ran the queries of the group, each ``{"file", "line", "func"}``. Every
+    one of them must name the relation (``book.author``,
+    ``note.article.author``); the relation is followed back through the
+    attribute chain on the line, and the fixes of all lines are merged.
+    ``prefetch_related`` is not suggested when the query has more conditions
+    or a ``LIMIT`` (``.filter()``, ``.first()``), or when the line calls such
+    a method on the manager: a prefetch would add a query, not remove one.
     """
+    if origins is None:
+        origins = [origin] if origin else []
+    origins = [o for o in origins if o]
     try:
         from django.apps import apps
 
-        if not apps.ready:
+        if not apps.ready or not origins:
             return None
         parsed = _parse(signature)
         if parsed is None:
@@ -215,19 +337,25 @@ def suggest(signature, origin=None):
             + _reverse_candidates(models, from_table, table, column)
             + _m2m_candidates(models, table, column)
         )
-        choice = _pick(candidates, origin)
+        if not candidates:
+            return None
+        choice = _pick(candidates, origins, _relation_index(models))
     except Exception:
         return None
     if choice is None:
         return None
-    model, field, method, relation = choice
+    model, fields, method, relation = choice
+    if method == "prefetch_related" and _PREFETCH_UNSAFE.search(signature):
+        return None
     owner = f"{_label(model)}.objects" if model is not None else "queryset"
+    args = ", ".join(f'"{f}"' for f in fields)
     return {
         "method": method,
         "model": f"{model._meta.app_label}.{_label(model)}" if model else None,
-        "field": field,
+        "field": fields[0],
+        "fields": fields,
         "relation": relation,
-        "code": f'{owner}.{method}("{field}")',
+        "code": f"{owner}.{method}({args})",
     }
 
 

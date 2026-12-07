@@ -10,6 +10,7 @@ from .models import (
     Book,
     Comment,
     Dog,
+    Note,
     Post,
     Profile,
     Review,
@@ -28,6 +29,7 @@ MODELS = (
     Animal,
     Dog,
     Comment,
+    Note,
 )
 
 
@@ -40,7 +42,7 @@ def create_tables():
 
 
 def seed(authors=3, books_per_author=1):
-    for model in (Comment, Dog, Animal, Post, Badge, Review, Tag, Profile, Book):
+    for model in (Note, Comment, Dog, Animal, Post, Badge, Review, Tag, Profile, Book):
         model.objects.all().delete()
     Author.objects.all().delete()
     for i in range(authors):

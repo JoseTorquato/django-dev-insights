@@ -8,7 +8,18 @@ from dev_insights.formatters import format_output
 from dev_insights.recorder import QueryRecorder
 from dev_insights.suggest import format_suggestion, suggest
 from testapp.db import create_tables, seed
-from testapp.models import Author, Badge, Book, Comment, Dog, Post, Profile, Review, Tag
+from testapp.models import (
+    Author,
+    Badge,
+    Book,
+    Comment,
+    Dog,
+    Note,
+    Post,
+    Profile,
+    Review,
+    Tag,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -334,3 +345,129 @@ def test_every_suggestion_applied_reduces_the_queries():
         count(reverse_o2o),
         count(lambda: reverse_o2o(Author.objects.select_related("profile"))),
     ) == (4, 1)
+
+
+# ---- review of PR #9, round 2 -------------------------------------------------------
+
+
+def test_relation_chain_suggests_the_path_from_the_loaded_rows():
+    for book in Book.objects.all():
+        Note.objects.create(book=book)
+
+    def run(qs=Note.objects.select_related("book")):
+        for note in qs.order_by("id"):
+            note.book.author.name
+
+    s = top_suggestion(run)
+    assert s["code"] == 'Note.objects.select_related("book__author")'
+    fixed = Note.objects.select_related("book__author")
+    assert (count(run), count(lambda: run(fixed))) == (4, 1)
+
+
+def test_relation_chain_through_a_manager_becomes_a_prefetch_path():
+    for book in Book.objects.all():
+        Note.objects.create(book=book)
+
+    def run(qs=Note.objects.select_related("book")):
+        for note in qs.order_by("id"):
+            list(note.book.tags.all())
+
+    s = top_suggestion(run)
+    assert s["code"] == 'Note.objects.prefetch_related("book__tags")'
+    fixed = Note.objects.prefetch_related("book__tags")
+    assert (count(run), count(lambda: run(fixed))) == (4, 3)
+
+
+def test_relation_chain_that_cannot_be_validated_gets_no_suggestion():
+    class Holder:
+        pass
+
+    holder = Holder()
+
+    def run():
+        for book in Book.objects.order_by("id"):
+            holder.item = book
+            holder.item.author.name  # "item" is not a relation of any model
+
+    assert top_suggestion(run) is None
+
+
+def _serialize(review):
+    writer = review.writer.name
+    editor = review.editor.name
+    return writer, editor
+
+
+def test_two_lines_of_one_group_are_merged_into_one_fix():
+    def run(qs=Review.objects):
+        for review in qs.order_by("id"):
+            _serialize(review)
+
+    with QueryRecorder() as rec:
+        run()
+    (group,) = rec.metrics()["similar_sqls"]
+    assert group["count"] == 6  # writer + editor: the same signature
+    assert group["suggestion"]["code"] == (
+        'Review.objects.select_related("writer", "editor")'
+    )
+    assert group["suggestion"]["fields"] == ["writer", "editor"]
+    fixed = Review.objects.select_related("writer", "editor")
+    assert (count(run), count(lambda: run(fixed))) == (7, 1)
+    # with only one of the two, half of the N+1 stays
+    assert count(lambda: run(Review.objects.select_related("writer"))) == 4
+
+
+def test_two_relations_on_the_same_line_are_merged():
+    def run():
+        for review in Review.objects.order_by("id"):
+            (review.writer.name, review.editor.name)
+
+    s = top_suggestion(run)
+    assert s["code"] == 'Review.objects.select_related("writer", "editor")'
+
+
+def test_a_line_of_the_group_that_names_nothing_means_no_suggestion():
+    def run():
+        for review in Review.objects.order_by("id"):
+            review.writer.name
+            Author.objects.get(pk=review.editor_id)
+
+    assert top_suggestion(run) is None
+
+
+def test_prefetch_is_not_suggested_when_the_manager_queries_anyway():
+    def filtered(qs=Author.objects):
+        for author in qs.order_by("id"):
+            list(author.book_set.filter(title__startswith="b"))
+
+    def first(qs=Author.objects):
+        for author in qs.order_by("id"):
+            author.book_set.first()
+
+    assert top_suggestion(filtered) is None
+    assert top_suggestion(first) is None
+    # a prefetch would only add a query: 4 -> 5
+    prefetched = Author.objects.prefetch_related("book_set")
+    assert (count(filtered), count(lambda: filtered(prefetched))) == (4, 5)
+    assert (count(first), count(lambda: first(prefetched))) == (4, 5)
+
+
+def _books_of(author):
+    return list(author.book_set.all())
+
+
+def test_prefetch_refused_on_extra_conditions_or_limit_in_the_sql():
+    import inspect
+
+    line = inspect.getsourcelines(_books_of)[1] + 1
+    origin = {"file": __file__, "line": line, "func": "_books_of"}
+    base = (
+        'SELECT "testapp_book"."id" FROM "testapp_book" '
+        'WHERE "testapp_book"."author_id" = ?'
+    )
+    # the same line, plain: prefetch is right
+    assert (
+        suggest(base, origin)["code"] == 'Author.objects.prefetch_related("book_set")'
+    )
+    assert suggest(base + ' AND "testapp_book"."title" = ?', origin) is None
+    assert suggest(base + " ORDER BY 1 LIMIT ?", origin) is None

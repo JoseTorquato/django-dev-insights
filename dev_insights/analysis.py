@@ -34,6 +34,19 @@ def _first(entries, key):
     return None
 
 
+def _origins(entries):
+    """The distinct lines that ran the queries of a group, in order."""
+    seen, origins = set(), []
+    for entry in entries:
+        origin = entry.get("origin")
+        if origin:
+            key = (origin.get("file"), origin.get("line"))
+            if key not in seen:
+                seen.add(key)
+                origins.append(origin)
+    return origins
+
+
 def _group(entries, key):
     groups = OrderedDict()
     for entry in entries:
@@ -75,7 +88,7 @@ def summarize(entries, slow_threshold_ms):
                 value = _first(group, extra)
                 if value:
                     item[extra] = value
-            suggestion = suggest(signature, item.get("origin"))
+            suggestion = suggest(signature, origins=_origins(group))
             if suggestion:
                 item["suggestion"] = suggestion
             similar_sqls.append(item)

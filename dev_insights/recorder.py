@@ -12,8 +12,10 @@ connection of the current thread, whatever the value of ``DEBUG``.
     rec.metrics()["similar_query_count"]
 
 The origin of each query (the innermost frame of your project, skipping Django
-and this library) is captured at execution time, only on the first occurrence
-of each signature: an N+1 of 500 queries walks the stack once.
+and this library) is captured at execution time, for every query: one group
+of similar queries can come from several lines (a serializer reading two
+foreign keys), and the suggested fix must cover all of them. Walking the
+stack costs a few microseconds per query, far less than the query itself.
 
 The middleware does not use this class: in development it keeps reading
 ``connection.queries``, exactly as before.
@@ -44,7 +46,6 @@ class QueryRecorder:
         self.using = using
         self.capture_origins = capture_origins
         self.entries = []
-        self._seen_signatures = set()
         self._stack = None
 
     def _aliases(self):
@@ -78,17 +79,14 @@ class QueryRecorder:
             "signature": signature,
             "alias": getattr(context.get("connection"), "alias", None),
         }
-        if self.capture_origins and signature not in self._seen_signatures:
-            self._seen_signatures.add(signature)
+        if self.capture_origins:
             entry["origin"] = capture_origin()
         self.entries.append(entry)
 
     def mark(self, new_origins=False):
-        """Position to slice the entries recorded from now on. With
-        ``new_origins``, origins are captured again for every signature, so a
-        block (one request) gets its own origins."""
-        if new_origins:
-            self._seen_signatures = set()
+        """Position to slice the entries recorded from now on.
+        (``new_origins`` is kept for compatibility: every query has its
+        origin now.)"""
         return len(self.entries)
 
     def metrics(self, start=0, end=None, slow_threshold_ms=None):

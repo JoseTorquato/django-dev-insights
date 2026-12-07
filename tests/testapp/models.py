@@ -106,3 +106,12 @@ class Comment(models.Model):
 
     class Meta:
         app_label = "testapp"
+
+
+class Note(models.Model):
+    """For relation chains: note.book.author, note.book.tags."""
+
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = "testapp"
