@@ -92,9 +92,9 @@ class QueryRecorder:
             # a line that only shows up late is still seen, for a few walks
             if limit is None or taken < limit or seen & (seen - 1) == 0:
                 self._origins_taken[signature] = taken + 1
-                entry["origin"], loaded_by = capture_context()
-                if loaded_by:
-                    entry["loaded_by"] = loaded_by
+                # loaded_by is always set when the stack was read ({} when
+                # plainly): its absence means "not known", see suggest.py
+                entry["origin"], entry["loaded_by"] = capture_context()
         self.entries.append(entry)
 
     def mark(self, new_origins=False):

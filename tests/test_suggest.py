@@ -157,7 +157,10 @@ def test_same_fix_for_every_candidate_is_given_without_a_model():
 # ---- where it shows -----------------------------------------------------------------
 
 
-def test_text_output_shows_the_suggestion():
+def test_text_output_shows_the_suggestion(monkeypatch):
+    # another test may leave OUTPUT_FORMAT="json" (seen with xdist)
+    monkeypatch.setattr("dev_insights.formatters.OUTPUT_FORMAT", "text")
+
     def run():
         for book in Book.objects.order_by("id"):
             book.author.name
@@ -709,7 +712,7 @@ def test_recorder_marks_the_queries_run_by_a_prefetch_or_an_iterator():
         list(it)
         list(Author.objects.iterator(chunk_size=100))
     plain, prefetch, _, with_to_attr, no_chunk, chunk = rec.entries
-    assert "loaded_by" not in plain
+    assert plain["loaded_by"] == {}  # read, and nothing special
     assert prefetch["loaded_by"]["prefetch"] == {
         "level": 0,
         "lookup": "book_set",
@@ -916,3 +919,126 @@ def test_rows_loaded_before_the_recording_get_no_suggestion():
             book.author.name
 
     assert suggestions(run) == [None]
+
+
+# ---- review round 6: the middleware path (DEBUG, runserver) -------------------------
+
+
+@pytest.fixture
+def middleware_path():
+    """The DEBUG path: queries from connection.queries with what sql_trace
+    attached when they ran, summarized by the DBCollector."""
+    from django.db import reset_queries
+    from django.db.backends.utils import CursorDebugWrapper
+
+    from dev_insights.collectors.db import DBCollector
+    from dev_insights.sql_trace import patch_cursor_debug_wrapper
+
+    original = (CursorDebugWrapper.execute, CursorDebugWrapper.executemany)
+    debug = connection.force_debug_cursor
+    CursorDebugWrapper._dev_insights_patched = False
+    patch_cursor_debug_wrapper()
+    connection.force_debug_cursor = True
+
+    def run_through_middleware(run):
+        reset_queries()
+        collector = DBCollector()
+        collector.start_collect()
+        run()
+        collector.finish_collect()
+        return [g.get("suggestion") for g in collector.get_metrics()["similar_sqls"]]
+
+    try:
+        yield run_through_middleware
+    finally:
+        connection.force_debug_cursor = debug
+        CursorDebugWrapper.execute, CursorDebugWrapper.executemany = original
+        CursorDebugWrapper._dev_insights_patched = False
+
+
+def _iterator_loop():
+    for author in Author.objects.order_by("id").iterator():
+        list(author.book_set.all())
+
+
+def _prefetch_loop():
+    qs = Author.objects.prefetch_related("reviews_written").order_by("id")
+    return [r.editor.name for a in qs for r in a.reviews_written.all()]
+
+
+def _prefetch_own_queryset_loop():
+    from django.db.models import Prefetch
+
+    lookup = Prefetch("reviews_written", queryset=Review.objects.order_by("-id"))
+    qs = Author.objects.prefetch_related(lookup).order_by("id")
+    return [r.editor.name for a in qs for r in a.reviews_written.all()]
+
+
+def _prefetch_to_attr_loop():
+    from django.db.models import Prefetch
+
+    lookup = Prefetch("reviews_written", to_attr="written")
+    qs = Author.objects.prefetch_related(lookup).order_by("id")
+    return [r.editor.name for a in qs for r in a.written]
+
+
+def _m2m_prefetch_loop():
+    qs = Tag.objects.prefetch_related("books").order_by("id")
+    return [b.author.name for tag in qs for b in tag.books.all()]
+
+
+def _chunked_iterator_loop():
+    for author in Author.objects.order_by("id").iterator(chunk_size=100):
+        list(author.book_set.all())
+
+
+def _plain_fk_loop():
+    for book in Book.objects.order_by("id"):
+        book.author.name
+
+
+def _reverse_fk_loop():
+    for author in Author.objects.order_by("id"):
+        list(author.book_set.all())
+
+
+def test_middleware_iterator_gets_no_prefetch(middleware_path):
+    assert middleware_path(_iterator_loop) == [None]
+
+
+def test_middleware_prefetch_gets_the_prefetch_with_a_queryset(middleware_path):
+    (s,) = middleware_path(_prefetch_loop)
+    assert s["code"] == (
+        'Author.objects.prefetch_related(Prefetch("reviews_written", '
+        'queryset=Review.objects.select_related("editor")))'
+    )
+    assert middleware_path(_prefetch_own_queryset_loop) == [None]
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        _iterator_loop,
+        _chunked_iterator_loop,
+        _prefetch_loop,
+        _prefetch_own_queryset_loop,
+        _prefetch_to_attr_loop,
+        _m2m_prefetch_loop,
+        _plain_fk_loop,
+        _reverse_fk_loop,
+    ],
+)
+def test_middleware_and_recorder_give_the_same_suggestions(middleware_path, run):
+    assert middleware_path(run) == suggestions(run)
+
+
+def test_unknown_loader_gets_no_suggestion():
+    from dev_insights.analysis import summarize
+
+    with QueryRecorder() as rec:
+        _plain_fk_loop()
+    entries = [dict(e) for e in rec.entries]
+    assert summarize(entries, 100)["similar_sqls"][0].get("suggestion")
+    for entry in entries:  # a path that does not record how Django ran it
+        entry.pop("loaded_by", None)
+    assert summarize(entries, 100)["similar_sqls"][0].get("suggestion") is None

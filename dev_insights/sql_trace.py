@@ -10,7 +10,7 @@ import functools
 
 from django.db import connection
 
-from .trace import capture_origin, capture_traceback, format_traceback
+from .trace import capture_context, capture_traceback, format_traceback
 
 
 def _depth():
@@ -37,9 +37,9 @@ def patch_cursor_debug_wrapper():
             try:
                 frames = capture_traceback(depth=_depth())
                 tb = format_traceback(frames)
-                origin = capture_origin()
+                origin, loaded_by = capture_context()
             except Exception:
-                tb = origin = None
+                tb = origin = loaded_by = None
 
             result = orig(self, sql, params)
 
@@ -55,12 +55,16 @@ def patch_cursor_debug_wrapper():
                                 last["traceback"] = tb
                             if origin:
                                 last["origin"] = origin
+                            if loaded_by is not None:
+                                last["loaded_by"] = loaded_by
                         else:
                             # best-effort: still attach if traceback missing
                             if tb and "traceback" not in last:
                                 last["traceback"] = tb
                             if origin and "origin" not in last:
                                 last["origin"] = origin
+                            if loaded_by is not None and "loaded_by" not in last:
+                                last["loaded_by"] = loaded_by
             except Exception:
                 pass
 

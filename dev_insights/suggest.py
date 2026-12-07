@@ -596,7 +596,8 @@ def _check_loader(group, positions, entries, skip, index, model_of):
     """The fix goes on the queryset that loaded the rows; check that query.
     When it cannot be told for sure, there is no fix.
 
-    - not found, or recorded without its stack (sampled out): no fix;
+    - not found, or recorded without knowing how Django ran it (sampled
+      out, or a path that does not record ``loaded_by``): no fix;
     - a ``union()`` / ``intersection()`` / ``difference()``: Django refuses
       ``select_related`` / ``prefetch_related`` on it (NotSupportedError);
     - read by ``.iterator()`` without ``chunk_size`` (seen in Django's
@@ -616,7 +617,7 @@ def _check_loader(group, positions, entries, skip, index, model_of):
         owners = {owner for owner, name, _, _ in index if name == step}
     tables = {o._meta.db_table for o in owners}
     i = _loader(entries, first, tables, skip)
-    if i is None or "origin" not in entries[i]:
+    if i is None or "loaded_by" not in entries[i]:
         group.pop("suggestion", None)
         return
     loader = entries[i]
