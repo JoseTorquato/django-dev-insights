@@ -115,3 +115,39 @@ class Note(models.Model):
 
     class Meta:
         app_label = "testapp"
+
+
+# round 3 of the review: a model common to the lines, chains with two owners
+
+
+class Letter(models.Model):
+    sender = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="+")
+    receiver = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="+")
+
+    class Meta:
+        app_label = "testapp"
+
+
+class Parcel(models.Model):
+    """Another model with a "sender" FK to the same table."""
+
+    sender = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="+")
+
+    class Meta:
+        app_label = "testapp"
+
+
+class Box(models.Model):
+    item = models.ForeignKey(Book, on_delete=models.CASCADE, related_name="+")
+
+    class Meta:
+        app_label = "testapp"
+
+
+class Crate(models.Model):
+    """Another model with an "item" FK to Book: two owners for one step."""
+
+    item = models.ForeignKey(Book, on_delete=models.CASCADE, related_name="+")
+
+    class Meta:
+        app_label = "testapp"

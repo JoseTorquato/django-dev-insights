@@ -23,7 +23,7 @@ Two different counts come out of it:
 
 from collections import OrderedDict
 
-from .suggest import suggest
+from .suggest import link_suggestions, suggest
 
 
 def _first(entries, key):
@@ -92,6 +92,12 @@ def summarize(entries, slow_threshold_ms):
             if suggestion:
                 item["suggestion"] = suggestion
             similar_sqls.append(item)
+    # the suggestions of one request, looked at together (deferred FKs,
+    # loops inside loops, chains cut in two groups)
+    positions = {}
+    for i, entry in enumerate(entries):
+        positions.setdefault(entry["signature"], []).append(i)
+    link_suggestions(similar_sqls, positions)
     # most repeated first: that is the one worth looking at
     similar_sqls.sort(key=lambda item: -item["count"])
 

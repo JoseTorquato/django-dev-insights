@@ -12,6 +12,8 @@ from testapp.models import (
     Author,
     Badge,
     Book,
+    Box,
+    Letter,
     Comment,
     Dog,
     Note,
@@ -386,8 +388,8 @@ def test_relation_chain_that_cannot_be_validated_gets_no_suggestion():
 
     def run():
         for book in Book.objects.order_by("id"):
-            holder.item = book
-            holder.item.author.name  # "item" is not a relation of any model
+            holder.thing = book
+            holder.thing.author.name  # "thing" is not a relation of any model
 
     assert top_suggestion(run) is None
 
@@ -471,3 +473,130 @@ def test_prefetch_refused_on_extra_conditions_or_limit_in_the_sql():
     )
     assert suggest(base + ' AND "testapp_book"."title" = ?', origin) is None
     assert suggest(base + " ORDER BY 1 LIMIT ?", origin) is None
+
+
+# ---- review of PR #9, round 3 -------------------------------------------------------
+
+
+def suggestions(run):
+    with QueryRecorder() as rec:
+        run()
+    return [g.get("suggestion") for g in rec.metrics()["similar_sqls"]]
+
+
+def test_deferred_foreign_key_gets_no_select_related():
+    def run():
+        for book in Book.objects.only("title").order_by("id"):
+            book.author.name
+
+    with QueryRecorder() as rec:
+        run()
+    assert all("suggestion" not in g for g in rec.metrics()["similar_sqls"])
+    # what the old suggestion would do on that queryset
+    from django.core.exceptions import FieldError
+
+    with pytest.raises(FieldError, match="deferred and traversed"):
+        list(Book.objects.only("title").select_related("author"))
+
+
+def test_a_loop_inside_another_merges_into_one_path():
+    def run(qs=Author.objects):
+        for author in qs.order_by("id"):
+            for book in author.book_set.all():
+                list(book.tags.all())
+
+    with QueryRecorder() as rec:
+        run()
+    codes = {g.get("suggestion", {}).get("code") for g in rec.metrics()["similar_sqls"]}
+    assert codes == {'Author.objects.prefetch_related("book_set__tags")'}
+    fixed = Author.objects.prefetch_related("book_set__tags")
+    assert (count(run), count(lambda: run(fixed))) == (7, 3)
+
+
+def test_two_loops_one_after_the_other_are_not_merged():
+    def run():
+        for book in Book.objects.order_by("id"):
+            book.author.name
+        for author in Author.objects.order_by("id"):
+            list(author.book_set.all())
+
+    codes = {s["code"] for s in suggestions(run) if s}
+    assert codes == {
+        'Book.objects.select_related("author")',
+        'Author.objects.prefetch_related("book_set")',
+    }
+
+
+def _describe(letter):
+    sender = letter.sender.name
+    receiver = letter.receiver.name
+    return sender, receiver
+
+
+def test_lines_merge_on_the_model_common_to_all_of_them():
+    for author in Author.objects.all():
+        Letter.objects.create(sender=author, receiver=author)
+
+    def run(qs=Letter.objects):
+        for letter in qs.order_by("id"):
+            _describe(letter)
+
+    (s,) = [s for s in suggestions(run) if s]
+    # "sender" is also a Parcel FK; only Letter has both
+    assert s["code"] == 'Letter.objects.select_related("sender", "receiver")'
+    fixed = Letter.objects.select_related("sender", "receiver")
+    assert (count(run), count(lambda: run(fixed))) == (7, 1)
+
+
+def test_chain_with_two_owners_gives_the_path_without_the_model():
+    for book in Book.objects.all():
+        Box.objects.create(item=book)
+    for author in Author.objects.all():
+        Profile.objects.get_or_create(owner=author)
+
+    def run(qs=Box.objects):
+        for box in qs.order_by("id"):
+            box.item.author.profile.bio
+
+    found = {s["code"] for s in suggestions(run) if s}
+    # Box.item and Crate.item: same path, model unknown; the longest path
+    # covers the shorter ones
+    assert found == {'queryset.select_related("item__author__profile")'}
+    fixed = Box.objects.select_related("item__author__profile")
+    assert (count(run), count(lambda: run(fixed))) == (10, 1)
+
+
+def test_safety_net_drops_a_fix_that_does_not_build_a_query():
+    from dev_insights.suggest import _as_suggestion, _relation_index
+    from django.apps import apps
+
+    index = _relation_index(apps.get_models())
+    assert _as_suggestion(Book, ["nope"], "select_related", "fk", index) is None
+    assert _as_suggestion(Book, ["title"], "select_related", "fk", index) is None
+    assert (
+        _as_suggestion(Author, ["book_set__nope"], "prefetch_related", "x", index)
+        is None
+    )
+    ok = _as_suggestion(Author, ["book_set__tags"], "prefetch_related", "x", index)
+    assert ok["code"] == 'Author.objects.prefetch_related("book_set__tags")'
+
+
+def test_origins_are_sampled_per_signature_and_still_suggest():
+    from dev_insights.analysis import summarize
+
+    for i in range(60):
+        Author.objects.create(name=f"extra {i}")
+    for author in Author.objects.all():
+        Book.objects.get_or_create(title=f"b{author.pk}", author=author)
+
+    def run():
+        for book in Book.objects.order_by("id"):
+            book.author.name
+
+    with QueryRecorder(origins_per_signature=50) as rec:
+        run()
+    group = [e for e in rec.entries if '"testapp_author"' in e["sql"]]
+    assert len(group) > 50
+    assert sum("origin" in e for e in group) == 50
+    s = summarize(rec.entries, 100)["similar_sqls"][0]["suggestion"]
+    assert s["code"] == 'Book.objects.select_related("author")'

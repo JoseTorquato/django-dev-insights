@@ -8,9 +8,13 @@ from .models import (
     Author,
     Badge,
     Book,
+    Box,
     Comment,
+    Crate,
     Dog,
+    Letter,
     Note,
+    Parcel,
     Post,
     Profile,
     Review,
@@ -30,6 +34,10 @@ MODELS = (
     Dog,
     Comment,
     Note,
+    Letter,
+    Parcel,
+    Box,
+    Crate,
 )
 
 
@@ -42,7 +50,9 @@ def create_tables():
 
 
 def seed(authors=3, books_per_author=1):
-    for model in (Note, Comment, Dog, Animal, Post, Badge, Review, Tag, Profile, Book):
+    for model in (Box, Crate, Letter, Parcel, Note, Comment, Dog, Animal, Post, Badge):
+        model.objects.all().delete()
+    for model in (Review, Tag, Profile, Book):
         model.objects.all().delete()
     Author.objects.all().delete()
     for i in range(authors):

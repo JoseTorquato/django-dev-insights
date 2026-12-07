@@ -213,27 +213,29 @@ def _resolve(candidate, chain, position, index):
     model, name, method, relation = candidate
     path = [name]
     many = method == "prefetch_related"
-    current = model._meta.concrete_model if model is not None else None
+    currents = {model._meta.concrete_model} if model is not None else set()
     for attr in reversed(chain[1:position]):
-        if current is None:
+        steps = [
+            (owner, rel_many)
+            for owner, rel_name, target, rel_many in index
+            if rel_name == attr and target in currents
+        ]
+        if not steps:
+            return None  # not a relation that leads there: do not guess
+        manys = {rel_many for _, rel_many in steps}
+        if len(manys) != 1:
             return None
-        owners = {
-            owner
-            for owner, rel_name, target, rel_many in index
-            if rel_name == attr and target is current
-        }
-        steps = {
-            rel_many
-            for owner, rel_name, target, rel_many in index
-            if rel_name == attr and target is current
-        }
-        if len(owners) != 1 or len(steps) != 1:
-            return None  # not a relation, or ambiguous: do not guess
-        current = owners.pop()
-        many = many or steps.pop()
+        # several models can own the step (two models with an "article" FK):
+        # the path is the same for all of them, only the model is unknown
+        currents = {owner for owner, _ in steps}
+        many = many or manys.pop()
         path.insert(0, attr)
     method = "prefetch_related" if many else "select_related"
-    return (current if position > 1 else model, "__".join(path), method, relation)
+    if position > 1:
+        root = next(iter(currents)) if len(currents) == 1 else None
+    else:
+        root = model
+    return (root, "__".join(path), method, relation)
 
 
 def _named_on_line(candidates, line, index):
@@ -281,7 +283,7 @@ def _pick(candidates, origins, index):
     ``a.writer`` and ``a.editor``, two FKs to the same table): the fix covers
     all of them, ``select_related("writer", "editor")``, or there is none."""
     unique = list(dict.fromkeys(candidates))
-    picks = []
+    per_line = []
     for origin in origins:
         line = _source_line(origin)
         if not line:
@@ -289,18 +291,32 @@ def _pick(candidates, origins, index):
         named = _named_on_line(unique, line, index)
         if not named:
             return None  # this line names no relation: the fix would not cover it
-        picks.extend(named)
-    picks = list(dict.fromkeys(picks))
+        per_line.append(named)
+    if not per_line:
+        return None
+    picks = list(dict.fromkeys(p for named in per_line for p in named))
+    methods = {p[2] for p in picks}
+    if len(methods) != 1:
+        return None
+    method = methods.pop()
     relations = {p[3] for p in picks}
     relation = relations.pop() if len(relations) == 1 else None
-    # one model, one method: every named field in one call
-    if len({p[0] for p in picks}) == 1 and len({p[2] for p in picks}) == 1:
-        fields = list(dict.fromkeys(p[1] for p in picks))
-        return (picks[0][0], fields, picks[0][2], relation)
-    # several models, the same fix (two models with an "author" FK)
-    agreed = _agree(picks)
-    if agreed is not None:
-        return (None, [agreed[1]], agreed[2], relation)
+    # a model that every line can use: its named fields, in one call
+    # (letter.sender on one line, letter.receiver on another: Letter, even if
+    # another model also has a "sender" FK)
+    common = set.intersection(*({p[0] for p in named} for named in per_line))
+    common.discard(None)
+    if len(common) == 1:
+        model = common.pop()
+        fields = list(dict.fromkeys(p[1] for p in picks if p[0] is model))
+        return (model, fields, method, relation)
+    # several models (or none known), each needing the same fields
+    fields = list(dict.fromkeys(p[1] for p in picks))
+    by_model = {}
+    for p in picks:
+        by_model.setdefault(p[0], set()).add(p[1])
+    if all(found == set(fields) for found in by_model.values()):
+        return (None, fields, method, relation)
     return None
 
 
@@ -347,16 +363,205 @@ def suggest(signature, origin=None, origins=None):
     model, fields, method, relation = choice
     if method == "prefetch_related" and _PREFETCH_UNSAFE.search(signature):
         return None
+    return _as_suggestion(model, fields, method, relation, _relation_index(models))
+
+
+def _target(model, path, index):
+    """The model at the end of ``a__b__c`` from ``model``, or None."""
+    current = model._meta.concrete_model
+    for step in path.split("__"):
+        targets = {
+            target
+            for owner, name, target, _ in index
+            if owner is current and name == step
+        }
+        if len(targets) != 1:
+            return None
+        current = targets.pop()
+    return current
+
+
+def _valid(model, fields, method, index):
+    """The safety net: the fix must build a query without errors. Nothing is
+    executed: select_related is compiled to SQL (invalid or non-relational
+    names raise FieldError), prefetch_related paths are walked in _meta."""
+    if model is None:
+        return True  # each step was checked when the chain was resolved
+    try:
+        if method == "select_related":
+            str(model._default_manager.all().select_related(*fields).query)
+            return True
+        return all(_target(model, path, index) is not None for path in fields)
+    except Exception:
+        return False
+
+
+def _as_suggestion(model, fields, method, relation, index):
+    if not _valid(model, fields, method, index):
+        return None
     owner = f"{_label(model)}.objects" if model is not None else "queryset"
     args = ", ".join(f'"{f}"' for f in fields)
     return {
         "method": method,
         "model": f"{model._meta.app_label}.{_label(model)}" if model else None,
         "field": fields[0],
-        "fields": fields,
+        "fields": list(fields),
         "relation": relation,
         "code": f"{owner}.{method}({args})",
     }
+
+
+# ---- the request as a whole ---------------------------------------------------------
+
+_SELECT_LIST = re.compile(rf"^\s*SELECT\s+(.*?)\s+FROM\s+{_IDENT}", re.I | re.S)
+_COLUMN = re.compile(rf"{_IDENT}\.{_IDENT}")
+
+
+def _deferred_loads(signatures, models):
+    """``{(model, fk name)}`` loaded one by one: a deferred FK (``only()`` /
+    ``defer()`` without it). ``SELECT t.pk, t.<fk col> FROM t WHERE t.pk = ?``
+    is Django loading that column for one row."""
+    found = set()
+    for signature in signatures:
+        select = _SELECT_LIST.search(signature or "")
+        parsed = _parse(signature)
+        if not select or not parsed:
+            continue
+        _, table, where_column = parsed
+        columns = [c[1] for c in _COLUMN.findall(select.group(1))]
+        model = next(
+            (m for m in models if m._meta.db_table == table and not m._meta.proxy), None
+        )
+        if model is None or len(columns) != 2:
+            continue
+        pk = model._meta.pk.column
+        if where_column != pk or pk not in columns:
+            continue
+        other = [c for c in columns if c != pk][0]
+        for field in model._meta.concrete_fields:
+            if field.is_relation and field.column == other:
+                found.add((model._meta.concrete_model, field.name))
+    return found
+
+
+def _interleaved(outer, inner):
+    """``inner`` runs inside the loop of ``outer`` (positions in the request)."""
+    return outer[0] < inner[0] < outer[-1]
+
+
+def link_suggestions(groups, positions):
+    """Fix the suggestions of one request, looking at all its groups.
+
+    ``groups``: the similar groups (dicts with ``signature`` and maybe
+    ``suggestion``); ``positions``: signature -> indexes of its queries.
+
+    - a deferred FK (only()/defer() without it): no select_related on it,
+      Django would raise "cannot be both deferred and traversed";
+    - a chain cut in two groups (``item`` and ``item__author``): the longer
+      path covers both;
+    - a loop inside another one (``for b in a.book_set.all(): b.tags``):
+      one path from the outer rows, ``prefetch_related("book_set__tags")``.
+    """
+    try:
+        from django.apps import apps
+
+        models = apps.get_models()
+        index = _relation_index(models)
+    except Exception:
+        return
+    deferred = _deferred_loads([g["signature"] for g in groups], models)
+
+    def model_of(s):
+        if not s.get("model"):
+            return None
+        try:
+            return apps.get_model(s["model"])._meta.concrete_model
+        except Exception:
+            return None
+
+    def rebuild(group, model, fields, method, relation):
+        suggestion = _as_suggestion(model, fields, method, relation, index)
+        if suggestion is None:
+            group.pop("suggestion", None)
+        else:
+            group["suggestion"] = suggestion
+
+    with_fix = [g for g in groups if g.get("suggestion")]
+    # deferred FK: drop the fix that would traverse it
+    for g in with_fix:
+        s = g["suggestion"]
+        model = model_of(s)
+        for path in s["fields"]:
+            first = path.split("__")[0]
+            if any(
+                name == first and (model is None or owner is model)
+                for owner, name in deferred
+            ):
+                g.pop("suggestion", None)
+                break
+    with_fix = [g for g in groups if g.get("suggestion")]
+    # a loop inside another loop: one path from the outer rows
+    for inner in with_fix:
+        s_in = inner["suggestion"]
+        inner_model = model_of(s_in)
+        if inner_model is None:
+            continue
+        for outer in with_fix:
+            if outer is inner or not outer.get("suggestion"):
+                continue
+            s_out = outer["suggestion"]
+            outer_model = model_of(s_out)
+            pos_out = positions.get(outer["signature"]) or []
+            pos_in = positions.get(inner["signature"]) or []
+            if outer_model is None or not pos_out or not pos_in:
+                continue
+            if not _interleaved(pos_out, pos_in):
+                continue
+            leads = [
+                p
+                for p in s_out["fields"]
+                if _target(outer_model, p, index) is inner_model
+            ]
+            if len(leads) != 1:
+                continue
+            merged = [f"{leads[0]}__{p}" for p in s_in["fields"]]
+            method = (
+                "prefetch_related"
+                if "prefetch_related" in (s_in["method"], s_out["method"])
+                else "select_related"
+            )
+            fields = [p for p in s_out["fields"] if p != leads[0]] + merged
+            rebuild(outer, outer_model, fields, method, s_out.get("relation"))
+            if outer.get("suggestion"):
+                inner["suggestion"] = dict(outer["suggestion"])
+            break
+    # a chain cut in two groups: the longer path covers the shorter one
+    with_fix = [g for g in groups if g.get("suggestion")]
+    original = {id(g): dict(g["suggestion"]) for g in with_fix}
+
+    def covers(longer, shorter):
+        same = (longer["model"], longer["method"]) == (
+            shorter["model"],
+            shorter["method"],
+        )
+        return same and all(
+            any(q == p or q.startswith(p + "__") for q in longer["fields"])
+            for p in shorter["fields"]
+        )
+
+    for short in with_fix:
+        s = original[id(short)]
+        best = max(
+            (
+                original[id(g)]
+                for g in with_fix
+                if g is not short and covers(original[id(g)], s)
+            ),
+            key=lambda c: sum(len(p) for p in c["fields"]),
+            default=None,
+        )
+        if best is not None and best["fields"] != s["fields"]:
+            short["suggestion"] = dict(best)
 
 
 def format_suggestion(suggestion):
