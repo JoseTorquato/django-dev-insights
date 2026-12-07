@@ -17,6 +17,27 @@ from .config import (
     EXCLUDE_PATHS,
 )
 
+_request_logs = {}
+
+
+def _request_log():
+    """The JSONL request log, if ``settings.DEV_INSIGHTS_LOG_FILE`` is set.
+
+    Read on every request (cheap), so the setting can change at runtime and in
+    tests. ``DEV_INSIGHTS_LOG_MAX_BYTES`` sets the rotation size.
+    """
+    path = getattr(settings, "DEV_INSIGHTS_LOG_FILE", None)
+    if not path:
+        return None
+    from .report import DEFAULT_LOG_MAX_BYTES, RequestLog
+
+    max_bytes = getattr(settings, "DEV_INSIGHTS_LOG_MAX_BYTES", None)
+    key = (str(path), max_bytes or DEFAULT_LOG_MAX_BYTES)
+    log = _request_logs.get(key)
+    if log is None:
+        log = _request_logs[key] = RequestLog(*key)
+    return log
+
 
 class DevInsightsMiddleware:
     """
@@ -90,6 +111,16 @@ class DevInsightsMiddleware:
         from .store import record_metrics
 
         record_metrics(final_metrics)
+
+        # Optional JSON Lines log, for tools that run in another process
+        log = _request_log()
+        if log is not None:
+            from .report import log_record
+
+            try:
+                log.write(log_record(request, response, final_metrics))
+            except Exception as exc:  # never break the request for the log
+                print(f"dev-insights: could not write {log.path}: {exc}")
 
         # Format complete output (text or JSON)
         output_str = format_output(final_metrics)
