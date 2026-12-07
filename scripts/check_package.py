@@ -9,6 +9,7 @@ It fails (exit 1) unless:
 
 1. ``dev_insights`` is imported from that environment, not from a source tree;
 2. the installed version is the expected one, and ``__version__`` agrees;
+   the wheel installs only the ``dev_insights`` package;
 3. the ``pytest11`` entry point ``dev_insights`` is registered and points to
    ``dev_insights.pytest_plugin``;
 4. the plugin works through that entry point (no ``-p``): a minimal Django
@@ -26,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-from importlib.metadata import entry_points, version
+from importlib.metadata import distribution, entry_points, version
 
 CONFTEST = """
 import django
@@ -78,6 +79,14 @@ def check_import(expected_version, source_tree):
     if dev_insights.__version__ != installed:
         fail(f"__version__ {dev_insights.__version__} != metadata {installed}")
     print(f"ok: dev_insights {installed} from {location}")
+
+
+def check_top_level():
+    top = distribution("django-dev-insights").read_text("top_level.txt") or ""
+    names = sorted(set(top.split()))
+    if names != ["dev_insights"]:
+        fail(f"the wheel installs top-level packages {names}, not only dev_insights")
+    print("ok: only dev_insights is installed (top_level.txt)")
 
 
 def check_entry_point():
@@ -143,6 +152,7 @@ def main():
     )
     args = parser.parse_args()
     check_import(args.expected_version, args.source_tree)
+    check_top_level()
     check_entry_point()
     check_plugin()
     print("package OK")

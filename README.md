@@ -28,6 +28,9 @@ In real-world Django apps a single view can inadvertently issue dozens or hundre
 - **HTML panel**: browse recent request metrics at `/__devinsights__/` — dark theme, severity colors, expandable detail rows, path filtering.
 - **Path filtering**: skip noisy requests (`/static/`, `/favicon.ico`) via `EXCLUDE_PATHS`.
 - **CI guard (pytest)**: a per-view query baseline, versioned in your repo, that only tightens — a request that runs more queries, more N+1-like repeats or more template renders than the baseline fails the test.
+- **Suggested fix**: an N+1 group that comes from following a relation gets the `select_related` / `prefetch_related` that removes it, read from your models.
+- **MCP server for coding agents**: `measure` a test, `compare` before and after a fix, list the `heavy_requests` of the dev server.
+- **Machine-readable measurements**: a JSON report from pytest and a JSON Lines request log from the dev server (both opt-in).
 - **Two output modes**: colored `text` for interactive development and structured `json` for logs/CI.
 - **Logging integration**: emit JSON to Python's `logging` system with optional file rotation.
 
@@ -37,9 +40,10 @@ In real-world Django apps a single view can inadvertently issue dozens or hundre
 
 ```bash
 pip install django-dev-insights
+pip install "django-dev-insights[mcp]"     # with the MCP server for coding agents
 ```
 
-The CI guard (pytest plugin) and the similar-query count need **0.4.0 or newer**. Upgrading from 0.3? See the "Upgrading from 0.3" notes in [CHANGELOG.md](CHANGELOG.md). On Django older than 4.2, pin Django (or `django-dev-insights<0.4`) first: otherwise pip upgrades Django to install 0.4.
+The MCP server, the JSON report, the request log and the suggested fixes need **0.5.0 or newer**. The CI guard (pytest plugin) and the similar-query count need **0.4.0 or newer**. Upgrading from 0.3? See the "Upgrading from 0.3" notes in [CHANGELOG.md](CHANGELOG.md). On Django older than 4.2, pin Django (or `django-dev-insights<0.4`) first: otherwise pip upgrades Django to install 0.4.
 
 **Compatibility:** Python 3.10–3.13 and Django 4.2, 5.0, 5.1, 5.2, 6.0 and 6.1 — every one of these Django versions and Python versions is exercised in CI.
 
@@ -335,7 +339,7 @@ metrics["similar_query_count"]       # e.g. 10
 metrics["similar_sqls"][0]["origin"] # {"file": "shop/views.py", "line": 12, "func": "book_list"}
 ```
 
-`QueryRecorder` uses `connection.execute_wrapper`, so it works with `DEBUG = False` (Django's test runner and pytest-django force it). It records queries from the current thread, on every database alias. The origin — the innermost frame of your code, skipping Django, this library and installed packages — is captured when the query runs, once per signature.
+`QueryRecorder` uses `connection.execute_wrapper`, so it works with `DEBUG = False` (Django's test runner and pytest-django force it). It records queries from the current thread, on every database alias. The origin — the innermost frame of your code, skipping Django, this library and installed packages — is captured when the query runs, for the first 50 executions of each signature (then the 64th, 128th, 256th…).
 
 ## CI guard: a per-view query baseline that only tightens
 
@@ -508,6 +512,8 @@ Off by default, and meant for **one process, the dev server** (the write lock is
 
 An MCP server gives an agent (Claude Code, Cursor, a local model behind an OpenAI-compatible API) the queries **measured** by this package, so it can measure, fix an N+1 and prove the gain with the numbers before and after.
 
+The same measurement that gates your CI is what the agent reads: queries counted in your tests, per view, against a baseline versioned in your repo. The agent fixes the N+1 and proves the improvement by running the test, not by clicking through the app.
+
 ```bash
 pip install "django-dev-insights[mcp]"     # the official MCP Python SDK (mcp>=1.2)
 ```
@@ -553,11 +559,23 @@ Measurements contain SQL with its parameters. The server writes a `.gitignore` (
 - **[django-zeal](https://github.com/taobojlen/django-zeal)** detects N+1 at the ORM level (it knows it was `Book.author` in a loop) and raises immediately. Use it together with this guard: zeal catches the N+1 pattern; the guard catches a view that got heavier than it was, in any SQL — `raw()`, managers, third-party code — and shows where it ran.
 - **[django-perf-rec](https://github.com/adamchainz/django-perf-rec)** records the full list of queries per test and fails on any change. The guard records three numbers per view and fails only when one goes up.
 
+### Example project and agent evaluation
+
+The repository (not the package) has a small Django project with four planted N+1s (ForeignKey, ManyToMany, reverse ForeignKey and template), one test each, and a harness that evaluates a model on fixing them with the MCP tools: tool calls, queries before and after, the suite green, tokens per second. See [examples/README.md](examples/README.md).
+
+```bash
+pip install -e ".[mcp]" pytest
+cd examples/n_plus_one_shop && pytest                       # 4 passed, N+1s included
+cd ../.. && python examples/eval/harness.py --dry-run --workdir <dir> --out results.json
+```
+
+`--dry-run` (the default) drives the same loop with a scripted agent, no model and no network. With `--live`, the code the model writes is **executed** by pytest: run it in a throwaway account, VM or container.
+
 ---
 
 ## Tips
 
-- The middleware only runs when `DEBUG = True` — it depends on `connection.queries`. To measure without `DEBUG` (in tests, for example), use `QueryRecorder` (below).
+- The middleware only runs when `DEBUG = True` — it depends on `connection.queries`. To measure without `DEBUG` (in tests, for example), use `QueryRecorder` (above).
 - Keep `ENABLE_TRACEBACKS` disabled by default — enable only when actively debugging.
 - Use `EXCLUDE_PATHS` to filter static files and health checks from the output.
 - The HTML panel stores metrics in memory only — data is cleared on server restart.
