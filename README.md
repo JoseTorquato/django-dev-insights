@@ -195,7 +195,7 @@ DEV_INSIGHTS_CONFIG = {
 | Collector | Config key | What it does |
 |-----------|-----------|--------------|
 | **DBCollector** | `'db'` | Query count, DB time, exact duplicates, similar queries (N+1), slow query detection. Optional stack traces, captured when each query runs. |
-| **ConnectionCollector** | `'connection'` | Detects setup queries (`SET search_path`, `SELECT VERSION`, `SHOW`) and connection reopens (`[Connection Reopens Detected]`: a connection that was open when the request started was replaced by another; opening a closed one, as on the first request or with `CONN_MAX_AGE = 0`, is not a reopen). |
+| **ConnectionCollector** | `'connection'` | Detects setup queries (`SET search_path`, `SELECT VERSION`, `SHOW`) and connection reopens (`[Connection Reopens Detected]`: a connection opened while the request already had one, i.e. closed and opened again during the request, or an open connection replaced by another; opening a closed one once, as on the first request or with `CONN_MAX_AGE = 0`, is not a reopen). |
 | **TemplateCollector** | `'template'` | Measures render time of each Django template. Opt-in — add `'template'` to `ENABLED_COLLECTORS`. |
 
 ---

@@ -1,4 +1,5 @@
 from django.db import connections
+from django.db.backends.signals import connection_created
 
 SETUP_PREFIXES = (
     "set ",
@@ -12,25 +13,47 @@ class ConnectionCollector:
 
     Collects setup queries executed on each connection (like `SET search_path`,
     `SELECT VERSION`, etc.) and detects if a connection was reopened during the
-    request (an open `connection` object replaced by another one; opening a
-    connection that was closed when the request started is not a reopen).
+    request.
+
+    A reopen is a connection opened while the request already had one: Django's
+    ``connection_created`` fired twice for the alias (opened, closed, opened
+    again), or once while the connection was already open when the request
+    started (an open connection replaced by another). Opening a connection
+    that was closed when the request started (the first request of a process,
+    or every request with ``CONN_MAX_AGE = 0``) is the normal first connection,
+    not a reopen. The underlying objects are compared with ``is``, never by
+    ``id()``: CPython reuses the address of a freed connection, so the new
+    one can have the same id as the old one.
     """
 
     def __init__(self):
         self.stats = {}
+        self._start = {}
+        self._created = {}
+
+    def _on_connection_created(self, sender, connection, **kwargs):
+        # only this thread's wrapper for the alias: other threads (a threaded
+        # dev server) have their own wrappers and their own requests
+        alias = getattr(connection, "alias", None)
+        start = self._start.get(alias)
+        if start is not None and start["wrapper"] is connection:
+            self._created[alias] = self._created.get(alias, 0) + 1
 
     def start_collect(self):
         # Record initial state for each connection alias
         self._start = {}
+        self._created = {}
         for alias in connections:
             conn = connections[alias]
             self._start[alias] = {
                 "start_query_count": len(getattr(conn, "queries", [])),
-                "start_conn_id": id(getattr(conn, "connection", None)),
-                "start_was_open": getattr(conn, "connection", None) is not None,
+                "wrapper": conn,
+                "start_conn": getattr(conn, "connection", None),
             }
+        connection_created.connect(self._on_connection_created, weak=False)
 
     def finish_collect(self):
+        connection_created.disconnect(self._on_connection_created)
         total_setup = 0
         setup_queries = {}
         reopens = []
@@ -38,7 +61,7 @@ class ConnectionCollector:
         for alias in connections:
             conn = connections[alias]
             start = self._start.get(
-                alias, {"start_query_count": 0, "start_conn_id": None}
+                alias, {"start_query_count": 0, "wrapper": None, "start_conn": None}
             )
             queries = getattr(conn, "queries", [])[start["start_query_count"] :]
 
@@ -61,21 +84,28 @@ class ConnectionCollector:
             setup_queries[alias] = alias_setup
             total_setup += len(alias_setup)
 
-            current_conn_id = id(getattr(conn, "connection", None))
-            # a reopen is an open connection replaced by another one. A
-            # connection that was closed at the start and opened by the
-            # request (the first request of the process, or CONN_MAX_AGE=0)
-            # is the normal first connection, not a reopen.
-            was_open = start.get("start_was_open", True)
-            is_open = getattr(conn, "connection", None) is not None
-            if was_open and is_open and start.get("start_conn_id") != current_conn_id:
+            if self._reopened(alias, conn, start):
                 reopens.append(alias)
 
+        # no reference to the old connection objects is kept past the request
+        self._start = {}
+        self._created = {}
         self.stats = {
             "total_setup_query_count": total_setup,
             "setup_queries": setup_queries,
             "connection_reopens": reopens,
         }
+
+    def _reopened(self, alias, conn, start):
+        start_conn = start.get("start_conn")
+        was_open = start_conn is not None
+        created = self._created.get(alias, 0)
+        if created >= 2 or (created >= 1 and was_open):
+            return True
+        # replaced without the signal (a backend that sets the attribute
+        # itself): an open connection that is now another object
+        current = getattr(conn, "connection", None)
+        return was_open and current is not None and current is not start_conn
 
     def get_metrics(self):
         return self.stats

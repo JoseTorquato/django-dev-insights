@@ -1,8 +1,56 @@
 import os
 import sys
 import importlib
+import json
+import subprocess
 from unittest.mock import patch, MagicMock
 from django.conf import settings
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+# run in its own process by test_reopens_on_a_real_sqlite_file
+_REOPEN_PROBE = """
+import json, sys
+from django.conf import settings
+settings.configure(DATABASES={"default": {
+    "ENGINE": "django.db.backends.sqlite3", "NAME": sys.argv[1],
+    "CONN_MAX_AGE": 600}})
+import django
+django.setup()
+from django.db import connection
+from dev_insights.collectors.connection import ConnectionCollector
+
+def query():
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT 1")
+
+def replace():
+    # a persistent connection swapped by hand, without connection_created
+    connection.connection = connection.get_new_connection(
+        connection.get_connection_params())
+
+CASES = {
+    "closed, opened": (False, [query]),
+    "closed, opened, opened again": (False, [query, query]),
+    "open, nothing": (True, []),
+    "open, closed, reopened": (True, [query, connection.close, query]),
+    "closed, opened, closed, reopened": (False, [query, connection.close, query]),
+    "persistent, replaced": (True, [replace, query]),
+}
+result = {}
+for name, (open_at_start, steps) in CASES.items():
+    if open_at_start:
+        query()
+    else:
+        connection.close()
+    collector = ConnectionCollector()
+    collector.start_collect()
+    for step in steps:
+        step()
+    collector.finish_collect()
+    result[name] = collector.get_metrics()["connection_reopens"]
+print(json.dumps(result))
+"""
 
 
 def setup_module(module):
@@ -288,6 +336,34 @@ class TestConnectionCollector:
             collector.finish_collect()
 
         assert collector.get_metrics()["connection_reopens"] == []
+
+    def test_reopens_on_a_real_sqlite_file(self, tmp_path):
+        """With real connections (a SQLite file: Django ignores close() on an
+        in-memory test database), in a fresh process. CPython can give the
+        new connection the address of the freed one, so the old id() check
+        missed a real reopen."""
+        script = tmp_path / "probe.py"
+        script.write_text(_REOPEN_PROBE, encoding="utf-8")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        env.pop("DJANGO_SETTINGS_MODULE", None)
+        out = subprocess.run(
+            [sys.executable, str(script), str(tmp_path / "db.sqlite3")],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(tmp_path),
+            check=True,
+        ).stdout
+        assert json.loads(out) == {
+            # the first request of a process, every request with CONN_MAX_AGE=0
+            "closed, opened": [],
+            "closed, opened, opened again": [],
+            "open, nothing": [],
+            "open, closed, reopened": ["default"],
+            "closed, opened, closed, reopened": ["default"],
+            "persistent, replaced": ["default"],
+        }
 
     def test_no_setup_queries(self):
         reload_config()

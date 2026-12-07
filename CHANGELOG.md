@@ -14,7 +14,7 @@ Measured queries for tools and coding agents: a JSON report from the test suite,
 - The report, the request log and the MCP server are opt-in. The MCP server needs the extra: `pip install "django-dev-insights[mcp]"`.
 - Similar-query groups gain a `suggestion` key (JSON output, panel, report) and a `try ...` line (text output, CI guard failure). Code that reads `similar_sqls` and ignores unknown keys is unaffected.
 - `QueryRecorder` entries now carry an `origin` for up to the first 50 executions of each signature (then the 64th, 128th, 256th…), not only the first one. Every entry with an `origin` also has `loaded_by`: how Django ran the query (`iterator` or `prefetch`), `{}` when it ran plainly; an entry without `origin` has no `loaded_by` (not known). Code that reads them and ignores unknown keys is unaffected; code that expected `origin` only on the first entry of a signature should not rely on that any more.
-- `[Connection Reopens Detected]` no longer appears when a request opens a connection that was closed when it started (the first request of a process, or every request with `CONN_MAX_AGE = 0`): only an open connection replaced by another is a reopen.
+- `[Connection Reopens Detected]` now means a connection opened while the request already had one: closed and opened again during the request, or an open connection replaced by another. It no longer appears when a request simply opens a connection that was closed when it started (the first request of a process, or every request with `CONN_MAX_AGE = 0`), and it now appears for real reopens that 0.4 missed.
 
 ### Added
 - **JSON report from the pytest plugin:** `pytest --dev-insights-report=PATH` writes, per test and per view, the metrics (queries, similar queries, template renders, slow and duplicate queries, DB time), every query grouped by signature with the SQL as executed and the project line that ran it (`where`), and the comparison with the baseline (`new`, `worse`, `better`, `same`). Works with pytest-xdist: the controller writes one report with the tests of every worker.
@@ -40,8 +40,8 @@ Measured queries for tools and coding agents: a JSON report from the test suite,
 - A recorded query has `loaded_by` when Django ran it through `QuerySet.iterator()` (with its `chunk_size`) or `prefetch_related` (lookup, level, `to_attr`, whether a queryset was given, and the model it ran for), read from Django's frames, on both paths (`QueryRecorder` and the DEBUG middleware with `ENABLE_TRACEBACKS`). The suggestions use it.
 
 ### Fixed
-- A false `[Connection Reopens Detected]` on a request that opened a connection closed when it started (see "Upgrading from 0.4").
-- The text output and its tracebacks show paths with `/` on Windows too, like `where` in the JSON.
+- Connection reopen detection (checked on 0.4.0): it compared `id()` of the underlying connection, and CPython often gives the new connection the address of the freed one, so a connection that was open, closed and reopened during a request was not reported; and every request that opened a closed connection was reported. It now counts Django's `connection_created` per alias during the request and compares the objects with `is` (see "Upgrading from 0.4").
+- The text output, its tracebacks and the CI guard's failure message (`at shop/views.py:7`) show paths with `/` on Windows too, like `where` in the JSON.
 - The 0.4.0 wheel also installed the repository's release check as a top-level `scripts` package (`scripts/check_package.py`) in `site-packages`. The wheel now holds only `dev_insights`, and the release check fails if it installs anything else.
 
 ## [0.4.0] - 2026-11-25
