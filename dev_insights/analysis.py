@@ -23,6 +23,8 @@ Two different counts come out of it:
 
 from collections import OrderedDict
 
+from .suggest import link_suggestions, suggest
+
 
 def _first(entries, key):
     for entry in entries:
@@ -30,6 +32,19 @@ def _first(entries, key):
         if value:
             return value
     return None
+
+
+def _origins(entries):
+    """The distinct lines that ran the queries of a group, in order."""
+    seen, origins = set(), []
+    for entry in entries:
+        origin = entry.get("origin")
+        if origin:
+            key = (origin.get("file"), origin.get("line"))
+            if key not in seen:
+                seen.add(key)
+                origins.append(origin)
+    return origins
 
 
 def _group(entries, key):
@@ -73,7 +88,26 @@ def summarize(entries, slow_threshold_ms):
                 value = _first(group, extra)
                 if value:
                     item[extra] = value
+            suggestion = suggest(signature, origins=_origins(group))
+            if suggestion:
+                item["suggestion"] = suggestion
             similar_sqls.append(item)
+    # the suggestions of one request, looked at together (deferred FKs,
+    # loops inside loops, chains cut in two groups)
+    positions = {}
+    for i, entry in enumerate(entries):
+        positions.setdefault(entry["signature"], []).append(i)
+    link_suggestions(similar_sqls, positions, entries)
+    # the origins are sampled: say so, other lines may run the query too
+    groups = _group(entries, "signature")
+    for item in similar_sqls:
+        group = groups[item["signature"]]
+        with_origin = sum(1 for e in group if e.get("origin"))
+        if item.get("suggestion") and with_origin < len(group):
+            item["suggestion"]["origins_sampled"] = {
+                "queries": len(group),
+                "with_origin": with_origin,
+            }
     # most repeated first: that is the one worth looking at
     similar_sqls.sort(key=lambda item: -item["count"])
 

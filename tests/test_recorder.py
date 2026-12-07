@@ -60,13 +60,13 @@ def test_origin_skips_django_and_this_library():
     assert origin["file"].endswith(THIS_FILE)
 
 
-def test_origin_captured_only_on_first_occurrence_of_each_signature():
+def test_origin_captured_for_every_query():
+    # one group can come from several lines (0.5): every query has its origin
     with QueryRecorder() as rec:
         n_plus_one()
     author_entries = [e for e in rec.entries if '"testapp_author"' in e["sql"]]
     assert len(author_entries) == 3
-    assert "origin" in author_entries[0]
-    assert all("origin" not in e for e in author_entries[1:])
+    assert {e["origin"]["line"] for e in author_entries} == {N_PLUS_ONE_LINE}
 
 
 def test_in_lists_of_different_sizes_are_similar():

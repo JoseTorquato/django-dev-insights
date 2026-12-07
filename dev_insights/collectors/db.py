@@ -33,6 +33,10 @@ class DBCollector:
                 entry["traceback"] = query["traceback"]
             if query.get("origin"):
                 entry["origin"] = query["origin"]
+            # how Django ran it (iterator, prefetch); absent = not known, and
+            # then no fix is suggested on the rows that query loaded
+            if "loaded_by" in query:
+                entry["loaded_by"] = query["loaded_by"]
             entries.append(entry)
         self.stats = summarize(entries, SLOW_QUERY_THRESHOLD_MS)
 

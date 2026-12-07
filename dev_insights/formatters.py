@@ -9,6 +9,7 @@ from .config import (
 )
 import json
 
+from .suggest import format_suggestion
 from .trace import format_origin
 
 init(autoreset=True)
@@ -173,6 +174,9 @@ def _format_text(metrics):
             origin = format_origin(item.get("origin"))
             if origin:
                 lines.append(f"{Fore.YELLOW}         at {origin}{Style.RESET_ALL}")
+            hint = format_suggestion(item.get("suggestion"))
+            if hint:
+                lines.append(f"         {hint}")
 
     # Slow queries
     if db_metrics.get("slow_query_count", 0) > 0:

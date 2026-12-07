@@ -91,17 +91,71 @@ def capture_origin():
     Walks the live frames instead of formatting the whole stack, so it is
     cheap enough to call when a query is executed.
     """
+    return capture_context()[0]
+
+
+def capture_context():
+    """``(origin, loaded_by)``: the origin (see ``capture_origin``) and how
+    Django ran the query, from its frames below your code (``{}`` when
+    plainly):
+
+    - ``"iterator": {"chunk_size": N or None}``: rows read by
+      ``QuerySet.iterator()``;
+    - ``"prefetch": {"root", "lookup", "level", "to_attr", "queryset"}``: run
+      by ``prefetch_related`` (or ``prefetch_related_objects``) for rows of
+      ``root`` (``app_label.Model``), at ``level`` of ``lookup``
+      (``"a__b"``); ``queryset`` when the ``Prefetch`` was given one.
+    """
     frame = sys._getframe(1)
+    loaded_by = {}
+    lookup_frame = None
     while frame is not None:
-        filename = frame.f_code.co_filename
-        if _is_origin_candidate(filename):
-            return {
-                "file": _display_path(filename),
-                "line": frame.f_lineno,
-                "func": frame.f_code.co_name,
-            }
+        code = frame.f_code
+        if _is_origin_candidate(code.co_filename):
+            return (
+                {
+                    "file": _display_path(code.co_filename),
+                    "line": frame.f_lineno,
+                    "func": code.co_name,
+                },
+                loaded_by,
+            )
+        name = code.co_name
+        if name == "prefetch_one_level" and lookup_frame is None:
+            lookup_frame = frame
+        elif name == "prefetch_related_objects" and lookup_frame is not None:
+            if "prefetch" not in loaded_by:
+                loaded_by["prefetch"] = _prefetch_details(lookup_frame, frame)
+        elif name == "_iterator" and "iterator" not in loaded_by:
+            try:
+                chunk_size = frame.f_locals.get("chunk_size")
+            except Exception:
+                chunk_size = None
+            loaded_by["iterator"] = {"chunk_size": chunk_size}
         frame = frame.f_back
-    return None
+    if lookup_frame is not None and "prefetch" not in loaded_by:
+        loaded_by["prefetch"] = _prefetch_details(lookup_frame, None)
+    return None, loaded_by
+
+
+def _prefetch_details(lookup_frame, objects_frame):
+    """What the prefetch was: its lookup, level, options and root model.
+    Anything unknown is left out (and then no fix is built on it)."""
+    details = {}
+    try:
+        lookup = lookup_frame.f_locals.get("lookup")
+        details["level"] = lookup_frame.f_locals.get("level")
+        details["lookup"] = lookup.prefetch_through
+        details["to_attr"] = lookup.to_attr
+        details["queryset"] = lookup.queryset is not None
+    except Exception:
+        details["queryset"] = True  # unknown: treated as the user's own
+    try:
+        instances = objects_frame.f_locals.get("model_instances")
+        details["root"] = next(iter(instances))._meta.label
+    except Exception:
+        pass
+    return details
 
 
 def format_origin(origin):

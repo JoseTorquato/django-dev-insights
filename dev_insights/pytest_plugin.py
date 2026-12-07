@@ -531,6 +531,11 @@ class Session:
             origin = _format_origin(m.top_similar.get("origin"))
             if origin:
                 lines.append(f"    at {origin}")
+            from .suggest import format_suggestion
+
+            hint = format_suggestion(m.top_similar.get("suggestion"))
+            if hint:
+                lines.append(f"    {hint}")
         lines.append(
             f"  If this is intended, update the baseline: pytest {UPDATE_FLAG}"
         )

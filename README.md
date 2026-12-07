@@ -274,6 +274,54 @@ The origin is the innermost frame of *your* code when the query ran. Frames from
 - **N+1 triggered from a template** (`{{ book.author.name }}` in a loop): the query runs while Django renders, so the origin is the line in your view that calls `render(...)`, not the line in the `.html` file.
 - **Your own code installed as a regular package** (in `site-packages`) is skipped like any other dependency: the origin falls back to the first frame outside it, which is usually the view that called it. If nothing of yours is on the stack, there is no origin. Editable installs (`pip install -e`) live outside `site-packages` and are reported normally.
 
+### Suggested fix: `select_related` or `prefetch_related`
+
+When a group of similar queries comes from following a relation in a loop, the output says which call removes it:
+
+```
+    [Similar SQLs (same query, different params)]:
+      -> (3x) SELECT "shop_author"."id", "shop_author"."name" FROM "shop_author" WHERE "shop_author"."id" = ? LIMIT ?
+         at shop/views.py:16 in books
+         try Book.objects.select_related("author") on the queryset that loads the rows
+```
+
+It is a hint ("try"), not a verdict: check the result with the numbers before and after.
+
+It is read from your models (`_meta`), matching the table and column the repeated query filters on:
+
+| Repeated query filters… | Relation | Suggestion |
+|---|---|---|
+| a table by its primary key | ForeignKey or OneToOne to it | `select_related("field")` |
+| a table by one of its unique FK columns | reverse OneToOne | `select_related("accessor")` |
+| a table by one of its FK columns | reverse ForeignKey | `prefetch_related("accessor")` (e.g. `book_set`) |
+| a many-to-many table by one of its two columns | ManyToMany, either side | `prefetch_related("field")` |
+
+It suggests only when **the line of your code that ran the query names the relation** (`book.author`, `author.book_set`, `book.tags`). The shape of the query alone is not enough: `Author.objects.get(pk=i)` or `Book.objects.filter(author_id=i).count()` in a loop look the same and are not fixed by `select_related` / `prefetch_related`. So there is no suggestion when:
+- the query does not have one of these shapes (raw SQL, a filter on another column), or is a `COUNT` / `EXISTS`;
+- the table or column is not a model's;
+- **there is no origin line, or it names none of the candidate relations**. That includes an N+1 triggered from a **template** (`{{ book.author.name }}` in a loop): its origin is the `render(...)` line in the view, so it gets no suggestion. Missing a fix is better than a wrong one;
+- the line names several relations that need different fixes;
+- it would be a `prefetch_related` but the manager runs its own query anyway: the repeated query has more conditions or a `LIMIT`, or the line calls `.filter()`, `.first()`, `.get()`, `.order_by()`, … on it. A prefetch would add a query there, not remove one.
+
+A **chain** on the line is followed back to the rows the loop loads: `note.book.author.name` gives `Note.objects.select_related("book__author")`, `note.book.tags.all()` gives `Note.objects.prefetch_related("book__tags")`. Each step must be a relation in your models; if one is not (an attribute of another object), there is no suggestion. If a step belongs to several models (two models with an `item` FK), the path is the same for all of them and is given without the model: `queryset.select_related("item__author")`. When a chain shows up as several groups (`item`, `item__author`, `item__author__profile`), they all get the longest path.
+
+One group can come from **several lines** (a serializer that reads `review.writer` and `review.editor`, two FKs to the same table, so the same query). The origin of the first 50 queries of each group is recorded (in a loop the lines repeat from the first iterations on), and then of the 64th, 128th, 256th…, so a line that only shows up late is still seen at a few stack walks' cost. When some queries of a group have no origin, the suggestion says so (`suggestion.origins_sampled`: `queries`, `with_origin`, and "other lines may run it too, measure again after the fix" in the text): a line that never got sampled may still run the query. The fixes of all lines are merged, on the model all lines have in common, `Review.objects.select_related("writer", "editor")`, and if one of the lines names no relation there is no suggestion: a fix that covers half of the N+1 is not offered.
+
+The groups of one request are also looked at together:
+- **a loop inside another one** (`for book in author.book_set.all(): book.tags.all()`, whose queries interleave in the request) gives one path from the outer rows, `Author.objects.prefetch_related("book_set__tags")`. Two loops one after the other are not merged;
+- **a deferred foreign key** (`Book.objects.only("title")`, then `book.author`): Django loads `author_id` row by row, and `select_related("author")` on that queryset would raise "cannot be both deferred and traversed", so there is no suggestion. Add the relation to `only()` (`only("title", "author__name").select_related("author")`).
+
+The query that **loaded the rows** is checked too. It is the last `SELECT` before the N+1 on the table of the model the fix is for (or, for a fix without a model, of any model that has the first field of the path), skipping the N+1 groups, `COUNT` / `EXISTS` and `LIMIT 1`. How Django ran it is read from Django's own frames when it was recorded (`loaded_by` on the query: `iterator` with its `chunk_size`, `prefetch` with its lookup, level, options and the model it ran for), not from the text of your code. The same is recorded on both paths: `QueryRecorder` (pytest plugin, CI guard) and the middleware (`DEBUG` with `ENABLE_TRACEBACKS`, attached by `sql_trace` to `connection.queries`), so both give the same suggestions. When that query cannot be found, or was recorded without knowing how Django ran it, there is no suggestion: none is better than a wrong one.
+- a `union()` / `intersection()` / `difference()` (`UNION`, `INTERSECT`, `EXCEPT` in its SQL): Django refuses `select_related` / `prefetch_related` after it (`NotSupportedError`), so there is no suggestion. Apply the fix to each queryset before combining them;
+- read by `.iterator()` without `chunk_size`, on the same line or not: `prefetch_related` is ignored there (Django 4.2) or raises (newer versions), so there is no `prefetch_related` suggestion; with `chunk_size` it is given, and `select_related` always is;
+- rows **loaded by a `prefetch_related`** (`for author in Author.objects.prefetch_related("reviews_written")`, then `review.editor` for each review): the fix goes inside the prefetch, on the queryset that ran it, `Author.objects.prefetch_related(Prefetch("reviews_written", queryset=Review.objects.select_related("editor")))`. The inner queryset is also in `suggestion.queryset`, and `suggestion.relation` is the inner fix's. It works the same through a ManyToMany and for a lookup with several steps (`Book.objects.prefetch_related(Prefetch("author__reviews_written", ...))`). Your `Prefetch` is rebuilt only when nothing of it is lost: a plain lookup, or a `to_attr` (kept, also in `suggestion.to_attr`). When it has its own `queryset` (a filter, an order), or the rows are an intermediate step of a longer lookup, there is no suggestion: add the `select_related` to your `Prefetch` queryset yourself.
+
+Last, every suggestion must build a query without errors (the `select_related` is compiled to SQL, never executed; `prefetch_related` paths are checked in the models), or it is dropped.
+
+When the named candidates all need the same fix (two models with an `author` FK), the suggestion is given without the model: `queryset.select_related("author")`. A ForeignKey to a proxy model is handled like one to the concrete model. A `unique=True` ForeignKey is still a manager on the other side, so its reverse gets `prefetch_related`; only a `OneToOneField` gets `select_related` in reverse.
+
+It appears in the text output, in the JSON output and panel (`similar_sqls[].suggestion`: `method`, `model`, `field`, `fields`, `relation`, `code`, and `queryset` for a `Prefetch`), in the pytest JSON report and in the CI guard's failure message.
+
 ## Recording queries without DEBUG
 
 ```python

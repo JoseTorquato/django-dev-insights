@@ -100,6 +100,7 @@ def test_n_plus_one_regression_fails_with_view_query_and_origin(project, monkeyp
         '        titles.append(f"{book.title} by {book.author.name}")  # N+1 line'
     )
     assert "at shop/views.py:%d in books" % line in out.replace(chr(92), "/"), out
+    assert 'try Book.objects.select_related("author") on the queryset' in out
     assert UPDATE in out
     # a failing check never rewrites the baseline
     assert json.loads(_baseline(project))["views"]["GET shop:books"]["queries"] == 1
@@ -362,6 +363,7 @@ def test_report_has_queries_origin_and_comparison(project, monkeypatch):
     similar = request["similar"][0]
     assert similar["count"] == 3 and '"shop_author"' in similar["signature"]
     assert similar["where"] == "shop/views.py:%d" % _n_plus_one_line()
+    assert similar["suggestion"]["code"] == 'Book.objects.select_related("author")'
     # every query, grouped by signature, with the SQL as executed
     assert [q["count"] for q in request["queries"]] == [3, 1]
     assert "= 1 LIMIT" in request["queries"][0]["example"]
