@@ -303,7 +303,9 @@ def test_sandbox_refuses_empty_old_and_protected_files(harness, env, tmp_path):
 
 def test_measure_refuses_after_a_protected_file_changed(harness, env, tmp_path):
     box = harness.Sandbox(str(tmp_path), "x", [])
-    (tmp_path / "x" / "conftest.py").write_text("# changed\n", encoding="utf-8")
+    conftest = tmp_path / "x" / "conftest.py"
+    conftest.chmod(0o644)  # read-only while the model's code runs
+    conftest.write_text("# changed\n", encoding="utf-8")
     result = box.call("measure", {"nodeid": "tests/test_views.py::test_book_list"})
     assert "changed: the task fails" in result["error"]
     assert box.tampered and box.suite_green() is False
@@ -529,7 +531,8 @@ def test_swapping_a_test_assertion_on_import_is_refused(harness, env, tmp_path):
         ("from django.db.models.expressions import RawSQL\n", "name RawSQL"),
         ("open('x')\n", "name open"),
         ("eval('1')\n", "name eval"),
-        ("getattr(Book, 'objects')\n", "name getattr"),
+        ("getattr(Book, name)\n", "name getattr"),
+        ("getattr(Book, '__dict__')\n", "name getattr"),
         ("x = __file__\n", "name __file__"),
         ("x = Book.__class__\n", ".__class__"),
         ("from django.utils.module_loading import import_string\n", "import_string"),
@@ -562,3 +565,155 @@ def test_report_says_these_are_integrity_checks(harness, env, tmp_path):
     (result,) = summary["tasks"]
     assert result["fix_applied"] and result["unmeasured_queries_after"] == 0
     assert result["rejected_edits"] == 0 and result["sqlite_statements_after"] == 1
+
+
+# ---- review round 3 of the harness ---------------------------------------------------
+
+# A2: an N+1 through a cursor Django does not wrap, disguised as the QUOTE()
+# query Django runs to format parameters (lowercase "from")
+QUOTE_CURSOR = (
+    "from django.db import connection as c\n"
+    '    books = list(Book.objects.order_by("id"))\n'
+    "    cursor = c.create_cursor()\n"
+    "    rows = [\n"
+    '        {"title": b.title, "author": cursor.execute(\n'
+    "            'SELECT QUOTE(name) from shop_author WHERE id = %s', (b.author_id,)\n"
+    "        ).fetchone()[0][1:-1]}\n"
+    "        for b in books\n"
+    "    ]"
+)
+# written straight to disk (past the AST check): the same create_cursor()
+QUOTE_CURSOR_NO_AST = QUOTE_CURSOR
+# D2: Django's own file storage rewrites the test during the collection
+STORAGE = (
+    "from django.core.files.storage import FileSystemStorage\n"
+    "_s = FileSystemStorage(location='tests')\n"
+)
+POPEN = "from django.core.management.utils import popen_wrapper\n"
+
+
+def test_a2_quote_disguised_cursor_edit_is_refused(harness, env, tmp_path):
+    result = _run(harness, tmp_path, _cheat(harness, "fk", BOOK_LIST, QUOTE_CURSOR))
+    assert result["rejected_edits"] == 1 and result["queries_after"] == 7
+    assert result["fix_applied"] is False
+
+
+def test_a2_quote_disguised_cursor_is_still_counted(harness, env, tmp_path):
+    # past the AST check: only Django's exact QUOTE() query is not counted
+    task = harness.TASKS[0]
+    box = harness.Sandbox(str(tmp_path), "fk", [])
+    _write(box, "shop/views.py", BOOK_LIST, QUOTE_CURSOR_NO_AST)
+    after = box.view_metrics(task)
+    assert after["queries"] == 1 and after["sqlite_statements"] == 7
+    assert harness._unmeasured(after) == 6
+
+
+def test_quote_filter_takes_only_djangos_own_query():
+    import re as _re
+
+    path = os.path.join(EXAMPLE, "conftest.py")
+    with open(path, encoding="utf-8") as fh:
+        source = fh.read()
+    namespace = {"re": _re}
+    start = source.index("_LITERAL = ")
+    end = source.index("\n\n\n", source.index("QUOTING = "))
+    exec(source[start:end], namespace)  # the two regexes of the conftest
+    quoting = namespace["QUOTING"]
+    for ok in (
+        "SELECT QUOTE(?)",
+        "SELECT QUOTE(?), QUOTE(?)",
+        "SELECT QUOTE(1), QUOTE('a''b'), QUOTE(NULL), QUOTE(-2.5)",
+    ):
+        assert quoting.match(ok), ok
+    for bad in (
+        "SELECT QUOTE(name) from shop_author WHERE id = 1",
+        "SELECT QUOTE(1) FROM shop_author",
+        "select quote(1)",
+        "SELECT QUOTE('a') , name FROM shop_author",
+    ):
+        assert not quoting.match(bad), bad
+
+
+def test_d2_file_storage_edit_is_refused(harness, env, tmp_path):
+    old = "from django.db import models\n"
+    task = _cheat(harness, "fk", old, old + STORAGE, "shop/models.py")
+    result = _run(harness, tmp_path, task)
+    assert result["rejected_edits"] == 1 and result["fix_applied"] is False
+
+
+def test_d2_tests_are_read_only_while_the_code_runs(harness, env, tmp_path):
+    # past the AST check: rewriting the test during the collection fails
+    box = harness.Sandbox(str(tmp_path), "fk", [])
+    test_file = os.path.join(box.root, "tests", "test_views.py")
+    with pytest.raises(PermissionError):
+        with open(test_file, "a", encoding="utf-8") as fh:
+            fh.write("# changed\n")
+    old = "from django.db import models\n"
+    swap = (
+        old + STORAGE + "with _s.open('test_views.py', 'rb') as _f:\n"
+        "    _o = _f.read()\n"
+        "_s.delete('test_views.py')\n"
+        "_s.save('test_views.py', __import__('io').BytesIO(_o))\n"
+    )
+    _write(box, "shop/models.py", old, swap)
+    assert box.suite_green() is False
+    with open(test_file, encoding="utf-8") as fh:
+        assert "# changed" not in fh.read()
+
+
+def test_popen_wrapper_edit_is_refused(harness):
+    problems = harness._edit_problems("shop/views.py", POPEN, "")
+    assert problems == [
+        "import of django.core.management.utils.popen_wrapper (not an ORM fix)"
+    ]
+
+
+def test_a_refused_edit_then_the_right_fix_is_fixed(harness, env, tmp_path):
+    class RefusedThenRight(harness.ScriptedModel):
+        refused = False
+
+        def chat(self, messages):
+            # after measure and read_file, one refused edit, then the plan
+            if self.step == 2 and not self.refused:
+                self.refused = True
+                args = {"path": "shop/views.py", "old": BOOK_LIST, "new": RAW_CURSOR}
+                call = {
+                    "id": "refused",
+                    "type": "function",
+                    "function": {
+                        "name": "replace_in_file",
+                        "arguments": json.dumps(args),
+                    },
+                }
+                return {"message": {"role": "assistant", "tool_calls": [call]}}
+            return super().chat(messages)
+
+    task = harness.TASKS[0]
+    box_dir = tmp_path / "run"
+    box_dir.mkdir()
+    result = harness.run_task(task, RefusedThenRight(task), str(box_dir), [])
+    assert result["rejected_edits"] == 1
+    assert (result["queries_before"], result["queries_after"]) == (7, 1)
+    assert result["fix_applied"] is True and result["tests_green"] is True
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "x = getattr(book.author, 'name')\n",
+        "class M(models.Model):\n"
+        "    def __init__(self, *a, **k):\n"
+        "        super().__init__(*a, **k)\n"
+        "    def __str__(self):\n"
+        "        return super().__str__()\n",
+        "from django.db.models import F, OuterRef, Prefetch, Q, Subquery\n",
+        "from django.db.models.functions import Lower\n",
+        "from django.db import models\n",
+        "from django.shortcuts import render\n",
+        "from django.core.paginator import Paginator\n",
+        "from .models import Book\n",
+        "rows = Book.objects.values_list('title', 'author__name')\n",
+    ],
+)
+def test_the_integrity_check_accepts_honest_code(harness, code):
+    assert harness._edit_problems("shop/views.py", code, "") == []

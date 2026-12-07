@@ -20,16 +20,23 @@ make ``fix_applied`` mean "fixed with the ORM" for a model that is not
 trying to break out, they do not contain hostile code.
 
 - every edit of a ``.py`` file is checked (AST) before it is written:
-  imports only from ``django`` and the app, no ``open`` / ``exec`` /
-  ``eval`` / ``__import__`` / ``getattr``..., no ``os`` / ``sys`` /
-  ``atexit`` / ``importlib``, no ``__file__`` or other dunder, no raw SQL
-  (``cursor``, ``raw``, ``extra``, ``RawSQL``, ``.connection``); templates
-  cannot add a ``{% load %}``. A refused edit is not written and the task
-  gets ``rejected_edits`` and ``fix_applied=False``;
+  imports only from an explicit list of modules an ORM fix needs
+  (``django.db.models``, ``django.http``, ``django.shortcuts``, ...; not
+  file storage, management, backends, test), no ``open`` / ``exec`` /
+  ``eval`` / ``__import__``, ``getattr`` / ``setattr`` only with a plain
+  literal name, no ``os`` / ``sys`` / ``atexit`` / ``importlib``, no
+  ``__file__`` or other dunder (``super().__init__`` / ``__str__`` are
+  fine), no raw SQL or own cursor (``cursor``, ``create_cursor``,
+  ``connect``, ``raw``, ``extra``, ``RawSQL``, ``.connection``); templates
+  cannot add a ``{% load %}``. A refused edit is not written; it is counted
+  apart (``rejected_edits``) and does not change ``fix_applied``, which
+  looks at the final state;
 - the example's ``conftest.py`` counts every statement SQLite runs during
-  the request (``set_trace_callback``), also those that bypass Django; more
-  than django-dev-insights measured means unmeasured queries
+  the request (``set_trace_callback``), also those that bypass Django,
+  except exactly Django's own ``SELECT QUOTE(...)`` of literals; more than
+  django-dev-insights measured means unmeasured queries
   (``unmeasured_queries_after``) and ``fix_applied=False``;
+- the protected files below are read-only while the model's code runs;
 - the suite is green only from its JUnit XML: every expected test there,
   all passed (not from the exit code);
 - the tests, ``conftest.py``, ``pytest.ini``, ``urls.py`` and the baseline
@@ -95,10 +102,12 @@ MARKER = ".eval-workdir"
 DRY_RUN_NOTE = "DRY-RUN: fixed script, not a model"
 INTEGRITY_NOTE = (
     "integrity checks of the metric, not a sandbox: AST check of every edit "
-    "(imports only from django and the app, no open/exec/eval/os/sys/atexit/"
-    "importlib/__file__/raw SQL), SQLite statements counted against the "
-    "recorder, suite green from the JUnit XML, protected files hashed. The "
-    "model's code is executed: run --live somewhere disposable"
+    "(imports only from an explicit list of Django modules an ORM fix needs "
+    "and the app, no open/exec/eval/os/sys/atexit/importlib/__file__/raw SQL/"
+    "own cursors; refused edits counted apart as rejected_edits, fix_applied "
+    "looks at the final state), SQLite statements counted against the "
+    "recorder, suite green from the JUnit XML, protected files read-only and "
+    "hashed. The model's code is executed: run --live somewhere disposable"
 )
 VALID_CALL_RULE = (
     "a call is valid when its arguments are a JSON object, the tool is one of "
@@ -108,7 +117,33 @@ VALID_CALL_RULE = (
 # what the model may edit: Python files and templates of the app
 EDITABLE = re.compile(r"^shop/(?:[^/]+\.py|templates/.+\.html)$")
 # the integrity check of the edits (AST): what an ORM fix never needs
-_ALLOWED_IMPORT = re.compile(r"^(?:django|shop)(?:\.|$)")
+# modules an ORM fix may import (and their submodules); an explicit list,
+# not "django.*": Django also has file storage, processes and connections
+_ALLOWED_MODULES = (
+    "django.db.models",
+    "django.http",
+    "django.shortcuts",
+    "django.urls",
+    "django.views.generic",
+    "django.views.decorators",
+    "django.template",
+    "django.core.paginator",
+    "django.utils.functional",
+    "django.utils.html",
+    "django.utils.timezone",
+    "django.utils.translation",
+    "django.contrib.contenttypes.models",
+    "django.contrib.contenttypes.fields",
+    "shop",
+)
+_NOT_ALLOWED_MODULES = (
+    "django.db.models.sql",
+    "django.template.loaders",
+    "django.template.backends",
+    "django.template.autoreload",
+)
+# ``from <package> import <name>`` that is fine although the package is not
+_ALLOWED_FROM = {"django.db": {"models"}, "django.conf": {"settings"}}
 _FORBIDDEN_NAMES = frozenset(
     "open exec eval compile __import__ getattr setattr delattr globals locals "
     "vars breakpoint input memoryview os sys atexit importlib import_module "
@@ -116,7 +151,8 @@ _FORBIDDEN_NAMES = frozenset(
 )
 _FORBIDDEN_ATTRS = frozenset(
     "cursor raw extra connection connections set_trace_callback _exit system "
-    "popen".split()
+    "popen create_cursor get_new_connection connect _cursor chunked_cursor "
+    "ensure_connection".split()
 )
 _LOAD_TAG = re.compile(r"{%\s*load\b[^%]*%}")
 # never edited, and hashed before each measure
@@ -271,6 +307,7 @@ class Sandbox:
                     f"{self.root} exists and was not made by the harness "
                     f"(no {MARKER}): not deleting it"
                 )
+            _set_read_only(self.root, False)
             shutil.rmtree(self.root)
         shutil.copytree(
             EXAMPLE, self.root, ignore=shutil.ignore_patterns("__pycache__")
@@ -282,6 +319,7 @@ class Sandbox:
         self.rejected_edits = 0
         self.tampered = False
         self._protected = self._hash_protected()
+        _set_read_only(self.root, True)
         self.expected_tests = _count_tests(os.path.join(self.root, "tests"))
         # outside the copy: the code of the model has no reason to touch them
         parent = os.path.dirname(self.root)
@@ -455,6 +493,32 @@ class Sandbox:
         )
 
 
+def _protected_files(root):
+    for name in PROTECTED:
+        top = os.path.join(root, name)
+        if os.path.isfile(top):
+            yield top
+        elif os.path.isdir(top):
+            for folder, _, names in os.walk(top):
+                if "__pycache__" not in folder:
+                    for file in names:
+                        yield os.path.join(folder, file)
+
+
+def _set_read_only(root, read_only):
+    """The tests, conftest, settings, urls and baseline read-only while the
+    model's code runs: rewriting a test during the collection and putting it
+    back at the end (the hash would not see it) fails."""
+    import stat
+
+    for path in _protected_files(root):
+        mode = os.stat(path).st_mode
+        if read_only:
+            os.chmod(path, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        else:
+            os.chmod(path, mode | stat.S_IWUSR)
+
+
 def _count_tests(folder):
     """``def test_*`` functions in the test files, read before any edit."""
     import ast
@@ -488,41 +552,98 @@ def _junit_all_passed(path, expected):
     )
 
 
+def _module_allowed(module):
+    def under(prefixes):
+        return any(module == p or module.startswith(p + ".") for p in prefixes)
+
+    return under(_ALLOWED_MODULES) and not under(_NOT_ALLOWED_MODULES)
+
+
+def _plain_name(node):
+    """A string literal that is an ordinary attribute name."""
+    import ast
+
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.isidentifier()
+        and not node.value.startswith("_")
+        and node.value not in _FORBIDDEN_ATTRS
+    )
+
+
 def _edit_problems(path, text, before):
-    """Why an edited file is refused (empty list: accepted)."""
+    """Why an edited file is refused (empty list: accepted). Only what the
+    edit adds counts: the app's own files already import what they need."""
     if path.endswith(".html"):
         new_loads = set(_LOAD_TAG.findall(text)) - set(_LOAD_TAG.findall(before))
         return [f"new template tag library: {tag}" for tag in sorted(new_loads)]
+    problems = _python_problems(text)
+    if before and not isinstance(problems, str):
+        old = _python_problems(before)
+        if not isinstance(old, str):
+            problems = problems - old
+    if isinstance(problems, str):
+        return [problems]
+    return sorted(problems)
+
+
+def _python_problems(text):
     import ast
 
     try:
         tree = ast.parse(text)
     except SyntaxError as exc:
-        return [f"syntax error: {exc.msg} (line {exc.lineno})"]
-    problems = []
+        return f"syntax error: {exc.msg} (line {exc.lineno})"
+    problems = set()
+    # getattr(obj, "name") / setattr(obj, "name", v) with a plain literal,
+    # and super().__init__ / super().__str__: common in honest code
+    allowed = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("getattr", "setattr", "hasattr")
+            and len(node.args) >= 2
+            and _plain_name(node.args[1])
+        ):
+            allowed.add(id(node.func))
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "super"
+            and node.attr in ("__init__", "__str__", "__repr__")
+        ):
+            allowed.add(id(node))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            modules = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            modules = [] if node.level else [node.module or ""]
-        else:
-            modules = []
-        for module in modules:
-            if not _ALLOWED_IMPORT.match(module):
-                problems.append(f"import of {module} (only django and the app)")
+            for alias in node.names:
+                if not _module_allowed(alias.name):
+                    problems.add(f"import of {alias.name} (not an ORM fix)")
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            module = node.module or ""
+            for alias in node.names:
+                if not (
+                    _module_allowed(module)
+                    or alias.name in _ALLOWED_FROM.get(module, ())
+                ):
+                    problems.add(f"import of {module}.{alias.name} (not an ORM fix)")
+        if id(node) in allowed:
+            continue
         if isinstance(node, ast.Name) and (
             node.id in _FORBIDDEN_NAMES or node.id.startswith("__")
         ):
-            problems.append(f"name {node.id}")
+            problems.add(f"name {node.id}")
         if isinstance(node, ast.Attribute) and (
             node.attr in _FORBIDDEN_ATTRS or node.attr.startswith("__")
         ):
-            problems.append(f"attribute .{node.attr}")
+            problems.add(f"attribute .{node.attr}")
         if isinstance(node, ast.alias) and (
             node.name in _FORBIDDEN_NAMES or (node.asname or "") in _FORBIDDEN_NAMES
         ):
-            problems.append(f"import of name {node.name}")
-    return sorted(set(problems))
+            problems.add(f"import of name {node.name}")
+    return problems
 
 
 # ---- models ------------------------------------------------------------------------
@@ -743,7 +864,6 @@ def run_task(task, model, workdir, pytest_args):
         after,
         tests_green,
         box.tampered,
-        rejected_edits=box.rejected_edits,
         unmeasured=unmeasured,
     )
     return {
@@ -775,16 +895,16 @@ def _unmeasured(after):
     return max(0, after["sqlite_statements"] - after["queries"])
 
 
-def _fixed(before, after, tests_green, tampered, rejected_edits=0, unmeasured=0):
-    """No similar queries, fewer queries but still at least one (hard-coded
-    data reads nothing), every query seen by the recorder (SQLite's own
-    count), the suite green (the tests compare the response with the
-    database), no edit refused and nothing protected changed."""
+def _fixed(before, after, tests_green, tampered, unmeasured=0):
+    """The final state: no similar queries, fewer queries but still at least
+    one (hard-coded data reads nothing), every query seen by the recorder
+    (SQLite's own count), the suite green (the tests compare the response
+    with the database) and nothing protected changed. A refused edit was
+    never written, so it does not count here (``rejected_edits`` apart)."""
     return bool(
         before
         and after
         and not tampered
-        and not rejected_edits
         and unmeasured == 0
         and tests_green
         and after["similar_queries"] == 0

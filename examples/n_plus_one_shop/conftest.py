@@ -3,6 +3,7 @@ test runners use). No pytest-django needed."""
 
 import json
 import os
+import re
 
 import django
 import pytest
@@ -37,6 +38,16 @@ def shop_data():
     seed()
 
 
+# Django runs exactly "SELECT " + ", ".join(["QUOTE(?)"] * n) (sqlite3/
+# operations.py); SQLite's trace shows it with the values expanded, so each
+# QUOTE() may hold one literal (number, NULL, 'string', X'hex') or "?", never
+# a column, and nothing else may follow
+_LITERAL = (
+    r"(?:\?|NULL|-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|'(?:[^']|'')*'|[xX]'[0-9a-fA-F]*')"
+)
+QUOTING = re.compile(rf"^SELECT QUOTE\({_LITERAL}\)(?:, QUOTE\({_LITERAL}\))*$")
+
+
 @pytest.fixture(autouse=True)
 def sqlite_statements(request):
     """For the evaluation harness only (examples/eval), when
@@ -55,10 +66,10 @@ def sqlite_statements(request):
     state = {"on": False}
 
     def trace(statement):
-        # SELECT QUOTE(?, ...) is Django formatting the parameters of a
-        # query for display (the recorder), not a query of the view
-        quoting = statement.startswith("SELECT QUOTE(") and " FROM " not in statement
-        if state["on"] and not quoting:
+        # exactly what Django runs to format the parameters of a query for
+        # display (sqlite3/operations.py, used by the recorder), not a query
+        # of the view; anything else counts
+        if state["on"] and not QUOTING.match(statement):
             counts[-1] += 1
 
     def started(**kwargs):
