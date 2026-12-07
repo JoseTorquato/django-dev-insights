@@ -454,7 +454,50 @@ DEV_INSIGHTS_LOG_FILE = BASE_DIR / ".dev_insights" / "requests.jsonl"
 DEV_INSIGHTS_LOG_MAX_BYTES = 5 * 1024 * 1024   # default; then rotated to requests.jsonl.1
 ```
 
-Off by default, and meant for **one process, the dev server** (the write lock is per process: with several workers, e.g. gunicorn, the rotation can race). With it, the middleware (which only runs with `DEBUG = True`) appends one line per request: time, method, path, view, status, total time, queries, similar queries, slow queries, DB time, the similar and slow queries with `where`, and the template count when the template collector is on. When the next line would pass `DEV_INSIGHTS_LOG_MAX_BYTES`, the file becomes `requests.jsonl.1` (replacing the previous one) and a new file starts. If the file cannot be renamed (on Windows, while another program has it open), lines keep going to the current file and the rotation is retried on the next request: no line is lost. Origins in this log need `ENABLE_TRACEBACKS = True`, as in the text output.
+Off by default, and meant for **one process, the dev server** (the write lock is per process: with several workers, e.g. gunicorn, the rotation can race). With it, the middleware (which only runs with `DEBUG = True`) appends one line per request: time, method, path, view, status, total time, queries, similar queries, slow queries, DB time, the similar and slow queries with `where`, and the template count when the template collector is on. When the next line would pass `DEV_INSIGHTS_LOG_MAX_BYTES`, the file becomes `requests.jsonl.1` (replacing the previous one) and a new file starts. If the file cannot be renamed (on Windows, while another program has it open), lines keep going to the current file and the rotation is retried on the next request: no line is lost. A reader that keeps the file open on Windows therefore delays the rotation; open, read and close it instead of following it (`tail -f`). Origins in this log need `ENABLE_TRACEBACKS = True`, as in the text output.
+
+## MCP server for coding agents
+
+An MCP server gives an agent (Claude Code, Cursor, a local model behind an OpenAI-compatible API) the queries **measured** by this package, so it can measure, fix an N+1 and prove the gain with the numbers before and after.
+
+```bash
+pip install "django-dev-insights[mcp]"     # the official MCP Python SDK (mcp>=1.2)
+```
+
+Claude Code, from the project root:
+
+```bash
+claude mcp add dev-insights -- django-dev-insights-mcp --project-root . --log-file .dev_insights/requests.jsonl
+```
+
+Any MCP client (`.mcp.json`, Cursor, …):
+
+```json
+{"mcpServers": {"dev-insights": {
+  "command": "django-dev-insights-mcp",
+  "args": ["--project-root", ".", "--log-file", ".dev_insights/requests.jsonl"]
+}}}
+```
+
+Tools:
+
+| Tool | What it does |
+|---|---|
+| `measure(nodeid)` | Runs one test (`tests/test_books.py::test_list`, marked `@pytest.mark.dev_insights`) with `--dev-insights-report` and returns a `measurement_id` plus, per request: metrics, comparison with the baseline, the similar (N+1) groups with `where` (`file:line`) and the suggested fix, and slow queries. |
+| `compare(before_id, after_id)` | Two measurements: per view, before / after / delta of each metric, the N+1 groups fixed and the ones remaining, and an `overall` (`better`, `worse`, `same`). With `after_id="baseline"`: one measurement against the baseline file. |
+| `heavy_requests(limit, sort_by)` | The heaviest recent requests of the dev server, read from `DEV_INSIGHTS_LOG_FILE` (and its `.1` rotation). |
+
+Options: `--project-root` (default: current directory; the server runs pytest there, and `where` paths are relative to it), `--log-file`, `--data-dir` (default `.dev_insights`; the measurements go to its `measurements/` subfolder, the only place the server writes or deletes; the project root, a folder above it, or a `measurements/` folder with other files are refused), `--keep` (measurements kept, default 50; each is two files with the server's own names, the oldest are removed and nothing else is ever touched), `--python` (the interpreter that runs pytest), `--timeout` (seconds, default 300; on timeout the whole process tree, pytest-xdist workers included, is killed at once), `--pytest-arg` (repeatable).
+
+Errors (an invalid node id, a test that matches nothing, a test that failed before calling a view, an unknown measurement) come back as MCP tool errors (`isError: true`) with a message meant for the agent, including the end of the pytest output when there is one. `heavy_requests` reads only the last 8 MB of each log file.
+
+Safety:
+- it **only reads** the configured log file and the measurements it wrote. It opens, reads and closes the log on each call and never keeps it open: on Windows, a reader that keeps the file open delays the rotation, and the log grows past `DEV_INSIGHTS_LOG_MAX_BYTES`;
+- it **only runs** `python -m pytest <node id>` for a test file inside the project root, with a timeout. A node id that starts with `-` (a pytest option) or `@` (an arguments file), an absolute path, a drive (`C:`) or a UNC path (`//host/share`), or one that points outside the root is refused, before the disk is touched;
+- the tests it runs **inherit the environment of the MCP client** that started it (variables such as `DJANGO_SETTINGS_MODULE` or database URLs): start it from the environment you would run `pytest` in;
+- it opens **no network connection**: the client talks to it over stdio.
+
+Measurements contain SQL with its parameters. The server writes a `.gitignore` (`*`) inside `<data-dir>/measurements/` with the first measurement, so they stay out of version control.
 
 ### How it relates to other tools
 

@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    name: test (py${{ matrix.python-version }}, Django ${{ matrix.django }}${{ matrix.extras && ' + pytest-django, xdist' || '' }})
+    name: test (py${{ matrix.python-version }}, Django ${{ matrix.django }}${{ matrix.extras && ' + pytest-django, xdist, mcp' || '' }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -35,7 +35,7 @@ jobs:
           # skipped elsewhere
           - python-version: "3.13"
             django: "5.2"
-            extras: "pytest-django pytest-xdist"
+            extras: "pytest-django pytest-xdist mcp"
 
     steps:
       - name: Checkout
