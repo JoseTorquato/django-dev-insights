@@ -451,6 +451,22 @@ def _check_data_dir(base, root):
         raise ToolError("--data-dir cannot be above the project root")
 
 
+def _request_raised(output):
+    """The test reached Django's request handling and it raised: Django's
+    handler frames, its debug page (rendered for an exception in a view, and
+    failing itself on Django 4.2 without SECRET_KEY) or its "Internal Server
+    Error" log line."""
+    text = output.replace("\\", "/")
+    return any(
+        marker in text
+        for marker in (
+            "django/core/handlers/",
+            "django/views/debug.py",
+            "Internal Server Error: /",
+        )
+    )
+
+
 _NO_PYTEST = ("No module named pytest",)
 _NO_DJANGO_SETUP = (
     "settings are not configured",
@@ -494,6 +510,12 @@ def _no_measurement_message(nodeid, returncode, tail, problem=None):
             f"No test matches this node id: {nodeid} (pytest exit code "
             f"{returncode}). Check the file path and the test name.\n"
             f"Output:\n{tail}"
+        )
+    if returncode not in (0, None) and _request_raised(tail):
+        return (
+            f"The view raised an exception (or Django failed while handling "
+            f"the request), so nothing was measured (pytest exit code "
+            f"{returncode}). Fix the error in the output first:\n{tail}"
         )
     if returncode not in (0, None):
         return (

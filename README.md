@@ -569,11 +569,11 @@ Measurements contain SQL with its parameters. The server writes a `.gitignore` (
 
 ### Example project and agent evaluation
 
-The repository (not the package) has a small Django project with four planted N+1s (ForeignKey, ManyToMany, reverse ForeignKey and template), one test each, and a harness that evaluates a model on fixing them with the MCP tools: tool calls, queries before and after, the suite green, tokens per second. See [examples/README.md](https://github.com/JoseTorquato/django-dev-insights/blob/main/examples/README.md).
+The repository (not the package) has a small Django project with eight planted N+1s (four basic ones: ForeignKey, ManyToMany, reverse ForeignKey and template; four harder ones: nested loops, a `Prefetch` with its own queryset, a paginated page and a model property), one test each, and a harness that evaluates a model on fixing them with the MCP tools: tool calls, queries before and after, the suite green, tokens per second. See [examples/README.md](https://github.com/JoseTorquato/django-dev-insights/blob/main/examples/README.md).
 
 ```bash
 pip install -e ".[mcp]" pytest
-cd examples/n_plus_one_shop && pytest                       # 4 passed, N+1s included
+cd examples/n_plus_one_shop && pytest                       # 8 passed, N+1s included
 cd ../.. && python examples/eval/harness.py --dry-run --workdir <dir> --out results.json
 ```
 
