@@ -1,5 +1,6 @@
 import time
 import logging
+import threading
 from logging import FileHandler
 
 from django.conf import settings
@@ -18,6 +19,13 @@ from .config import (
 )
 
 _request_logs = {}
+# The middleware runs in several threads at once under the threaded dev
+# server (runserver's default). These locks guard the module-level state that
+# requests create on first use: one RequestLog per file (two would rotate the
+# same file without knowing about each other) and the JSON logger's handler
+# (two would write every line twice).
+_request_logs_lock = threading.Lock()
+_logger_lock = threading.Lock()
 
 
 def _request_log():
@@ -35,8 +43,26 @@ def _request_log():
     key = (str(path), max_bytes or DEFAULT_LOG_MAX_BYTES)
     log = _request_logs.get(key)
     if log is None:
-        log = _request_logs[key] = RequestLog(*key)
+        with _request_logs_lock:
+            log = _request_logs.get(key)
+            if log is None:
+                log = _request_logs[key] = RequestLog(*key)
     return log
+
+
+def _json_logger():
+    """The logger for ``OUTPUT_FORMAT = "json"``, with a FileHandler for
+    ``OUTPUT_LOG_FILE`` added once, if the logger has no handler yet."""
+    logger = logging.getLogger(OUTPUT_LOGGER_NAME)
+    if not logger.handlers and OUTPUT_LOG_FILE:
+        with _logger_lock:
+            if not logger.handlers:
+                fh = FileHandler(OUTPUT_LOG_FILE)
+                fh.setLevel(logging.INFO)
+                fh.setFormatter(logging.Formatter("%(message)s"))
+                logger.addHandler(fh)
+                logger.setLevel(logging.INFO)
+    return logger
 
 
 class DevInsightsMiddleware:
@@ -94,13 +120,17 @@ class DevInsightsMiddleware:
                 collectors.append(cls())
             except Exception:
                 pass
-        for collector in collectors:
-            collector.start_collect()
-
+        # start inside the try: if a collector fails to start, the ones that
+        # already started are still finished (they may have connected signal
+        # receivers or patched something for this request)
+        started = []
         try:
+            for collector in collectors:
+                collector.start_collect()
+                started.append(collector)
             response = self.get_response(request)
         finally:
-            for collector in collectors:
+            for collector in started:
                 collector.finish_collect()
 
         total_request_time = (time.time() - request_start_time) * 1000
@@ -137,14 +167,7 @@ class DevInsightsMiddleware:
         # If configured to emit JSON to a logger, do that instead of plain print
         if OUTPUT_FORMAT == "json" and OUTPUT_LOGGER_NAME:
             try:
-                logger = logging.getLogger(OUTPUT_LOGGER_NAME)
-                if not logger.handlers and OUTPUT_LOG_FILE:
-                    fh = FileHandler(OUTPUT_LOG_FILE)
-                    fh.setLevel(logging.INFO)
-                    fh.setFormatter(logging.Formatter("%(message)s"))
-                    logger.addHandler(fh)
-                    logger.setLevel(logging.INFO)
-                logger.info(output_str)
+                _json_logger().info(output_str)
             except Exception:
                 print(output_str)
         else:
