@@ -15,6 +15,12 @@ class Book(models.Model):
     class Meta:
         app_label = "shop"
 
+    @property
+    def average_stars(self):
+        """Mean of the review stars (used by shop/book_ratings.html)."""
+        stars = [review.stars for review in self.review_set.all()]
+        return round(sum(stars) / len(stars), 2) if stars else None
+
 
 class Tag(models.Model):
     name = models.CharField(max_length=50)

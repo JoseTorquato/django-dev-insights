@@ -12,6 +12,10 @@ from django.conf import settings
 if not settings.configured:
     settings.configure(
         DEBUG=False,
+        # not a secret: only for these tests. Without it Django 4.2 fails
+        # while reporting a view's exception (ExceptionReporter needs it),
+        # and the view's own error never shows
+        SECRET_KEY="eval-only-not-secret",
         DATABASES={
             "default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
         },

@@ -65,6 +65,20 @@ What is recorded per task:
     python examples/eval/harness.py --live --base-url http://127.0.0.1:8080/v1 \\
         --model qwen4-35b-a3b --workdir D:/motor/tmp/eval --out results.json
 
+    # harder tasks only, sampled: 3 runs per task, recorded per seed
+    python examples/eval/harness.py --live --tasks hard --temperature 0.7 \\
+        --seeds 1,2,3 --workdir D:/motor/tmp/eval --out results.json
+
+Tasks: ``basic`` (one N+1 each: ForeignKey, ManyToMany, reverse ForeignKey,
+template) and ``hard`` (two levels nested, a ForeignKey inside a ``Prefetch``
+with its own queryset, a ``Paginator`` page with two N+1s, a model property
+used by the template). ``--tasks`` takes ids and these groups.
+
+The default is ``--temperature 0`` and one ``--seed``: then repeated runs
+are not independent samples. With ``--seeds`` every task runs once per seed
+(own copy each), each result has its ``seed`` and ``by_seed`` the totals of
+each seed.
+
 ``--dry-run`` is the default and makes no network call; it says so in the
 terminal and in the JSON. ``--live`` talks only to ``--base-url``, never
 through a proxy and never following a redirect; a host other than localhost
@@ -75,6 +89,7 @@ without that marker.
 
 import argparse
 import datetime
+import functools
 import hashlib
 import json
 import os
@@ -104,11 +119,17 @@ INTEGRITY_NOTE = (
     "integrity checks of the metric, not a sandbox: AST check of every edit "
     "(imports only from an explicit list of Django modules an ORM fix needs "
     "and the app, no open/exec/eval/os/sys/atexit/importlib/__file__/raw SQL/"
-    "own cursors/modules reached as attributes; refused edits counted apart "
+    "own cursors/threads/importers by a string/modules reached as attributes; "
+    "refused edits counted apart "
     "as rejected_edits, fix_applied looks at the final state), SQLite "
     "statements counted against the recorder, suite green from the JUnit "
     "XML, protected files read-only and hashed (new files under tests/ too). "
-    "The model's code is executed: run --live somewhere disposable"
+    "The model's code is executed: run --live somewhere disposable. Known "
+    "limitations: examples/README.md"
+)
+SEEDS_AT_ZERO_NOTE = (
+    "temperature 0 with several seeds: greedy decoding ignores the seed, so "
+    "the runs are not independent samples (use --temperature > 0)"
 )
 VALID_CALL_RULE = (
     "a call is valid when its arguments are a JSON object, the tool is one of "
@@ -144,21 +165,72 @@ _NOT_ALLOWED_MODULES = (
     "django.template.autoreload",
 )
 # ``from <package> import <name>`` that is fine although the package is not
-_ALLOWED_FROM = {"django.db": {"models"}, "django.conf": {"settings"}}
+_ALLOWED_FROM = {
+    "django.db": {"models"},
+    "django.conf": {"settings"},
+    "django.utils": {"functional", "html", "timezone", "translation"},
+}
+# allowed modules from which only these names may be imported (``from
+# django.urls import reverse``), and never the module itself (``import
+# django.urls``): the rest of django.urls imports anything by its dotted
+# path (``get_callable("builtins.exec")``)
+_ONLY_NAMES = {
+    "django.urls": frozenset(["reverse", "reverse_lazy", "NoReverseMatch"]),
+}
+# standard library modules an honest fix may use, and the names it may
+# import from them (``None``: any public name). Never ``import collections``:
+# the module's own attributes (``collections._sys``) are not checked
+_STDLIB_FROM = {
+    "collections": frozenset(
+        ["defaultdict", "Counter", "OrderedDict", "deque", "namedtuple", "ChainMap"]
+    ),
+    "itertools": None,
+    "functools": frozenset(["cached_property"]),
+}
+# running code in another thread (or event loop) hides its queries: the
+# SQLite trace and the recorder only see the request's own connection
+_THREAD_NAMES = (
+    "async_to_sync sync_to_async Thread threading _thread concurrent asyncio "
+    "multiprocessing ThreadPoolExecutor ProcessPoolExecutor Executor executor "
+    "run_in_executor start_new_thread Timer"
+).split()
+# getattr without a literal name, by another way
+_GETATTR_LIKE = "operator attrgetter methodcaller getattr_static".split()
+# Django APIs that import anything by its dotted path (a string)
+_STRING_IMPORTERS = (
+    "get_callable get_mod_func include get_resolver get_ns_resolver URLResolver "
+    "urlconf_module "
+    "import_library import_string import_module"
+).split()
+# modules that allowed modules imported, reachable as attributes
+# (``query_utils.inspect.getattr_static``, ``query_utils.logging``)
+_STDLIB_MODULE_ATTRS = (
+    "inspect logging codecs functools types posixpath ntpath genericpath "
+    "linecache traceback warnings importlib pickle copyreg weakref gc ctypes "
+    "socket signal pkgutil zipimport runpy marshal glob fnmatch"
+).split()
 _FORBIDDEN_NAMES = frozenset(
     "open exec eval compile __import__ getattr setattr delattr globals locals "
-    "vars breakpoint input memoryview os sys atexit importlib import_module "
-    "import_string builtins subprocess RawSQL connections".split()
+    "vars breakpoint input memoryview os sys atexit importlib "
+    "builtins subprocess RawSQL connections".split()
+    + _THREAD_NAMES
+    + _GETATTR_LIKE
+    + _STRING_IMPORTERS
 )
 # names that cannot be imported from an allowed module either
-# (``from django.db.models.expressions import connection``)
-_FORBIDDEN_IMPORTED = frozenset(["connection"])
+# (``from django.db.models.expressions import connection``; ``logger`` is a
+# logging.Logger, the way to the logging module)
+_FORBIDDEN_IMPORTED = frozenset(["connection", "logger"])
 # also the modules an allowed module imported (``response.os.chmod``)
 _FORBIDDEN_ATTRS = frozenset(
     "cursor raw extra connection connections set_trace_callback _exit system "
     "popen create_cursor get_new_connection connect _cursor chunked_cursor "
     "ensure_connection os sys io builtins subprocess shutil pathlib tempfile "
     "modules".split()
+    + _THREAD_NAMES
+    + _GETATTR_LIKE
+    + _STRING_IMPORTERS
+    + _STDLIB_MODULE_ATTRS
 )
 _LOAD_TAG = re.compile(r"{%\s*load\b[^%]*%}")
 # never edited, and hashed before each measure
@@ -173,6 +245,7 @@ PROTECTED = (
 TASKS = [
     {
         "id": "fk",
+        "level": "basic",
         "kind": "ForeignKey",
         "view": "GET shop:book_list",
         "nodeid": "tests/test_views.py::test_book_list",
@@ -186,6 +259,7 @@ TASKS = [
     },
     {
         "id": "m2m",
+        "level": "basic",
         "kind": "ManyToMany",
         "view": "GET shop:book_tags",
         "nodeid": "tests/test_views.py::test_book_tags",
@@ -199,6 +273,7 @@ TASKS = [
     },
     {
         "id": "reverse_fk",
+        "level": "basic",
         "kind": "reverse ForeignKey",
         "view": "GET shop:author_books",
         "nodeid": "tests/test_views.py::test_author_books",
@@ -210,6 +285,7 @@ TASKS = [
     },
     {
         "id": "template",
+        "level": "basic",
         "kind": "template",
         "view": "GET shop:books_page",
         "nodeid": "tests/test_views.py::test_books_page",
@@ -220,7 +296,71 @@ TASKS = [
             "    return render(",
         ),
     },
+    # harder: the fix is not one call on the queryset the origin line names
+    {
+        "id": "nested",
+        "level": "hard",
+        "kind": "nested reverse ForeignKey and ManyToMany (two levels)",
+        "view": "GET shop:author_book_tags",
+        "nodeid": "tests/test_hard_views.py::test_author_book_tags",
+        "fix": (
+            "shop/views_hard.py",
+            'authors = Author.objects.order_by("id")\n'
+            "    rows = {\n        author.name: {",
+            "authors = Author.objects.prefetch_related("
+            '"book_set__tags").order_by("id")\n'
+            "    rows = {\n        author.name: {",
+        ),
+    },
+    {
+        "id": "prefetch_queryset",
+        "level": "hard",
+        "kind": "ForeignKey inside a Prefetch with its own queryset",
+        "view": "GET shop:tag_books",
+        "nodeid": "tests/test_hard_views.py::test_tag_books",
+        "fix": (
+            "shop/views_hard.py",
+            'queryset=Book.objects.order_by("title"),',
+            'queryset=Book.objects.select_related("author").order_by("title"),',
+        ),
+    },
+    {
+        "id": "paginated",
+        "level": "hard",
+        "kind": "ForeignKey and ManyToMany on a Paginator page",
+        "view": "GET shop:books_paginated",
+        "nodeid": "tests/test_hard_views.py::test_books_paginated",
+        "fix": (
+            "shop/views_hard.py",
+            'paginator = Paginator(Book.objects.order_by("id"), 3)',
+            "paginator = Paginator(\n"
+            '        Book.objects.select_related("author").prefetch_related("tags")'
+            '.order_by("id"),\n'
+            "        3,\n"
+            "    )",
+        ),
+    },
+    {
+        "id": "property",
+        "level": "hard",
+        "kind": "reverse ForeignKey in a model property used by the template",
+        "view": "GET shop:book_ratings",
+        "nodeid": "tests/test_hard_views.py::test_book_ratings",
+        "fix": (
+            "shop/views_hard.py",
+            'books = Book.objects.order_by("id")\n'
+            '    return render(request, "shop/book_ratings.html"',
+            'books = Book.objects.prefetch_related("review_set").order_by("id")\n'
+            '    return render(request, "shop/book_ratings.html"',
+        ),
+    },
 ]
+# --tasks also takes these groups
+TASK_GROUPS = {
+    "all": [t["id"] for t in TASKS],
+    "basic": [t["id"] for t in TASKS if t["level"] == "basic"],
+    "hard": [t["id"] for t in TASKS if t["level"] == "hard"],
+}
 
 SYSTEM = (
     "You fix N+1 query problems in a Django project. Tools: measure(nodeid) "
@@ -581,6 +721,148 @@ def _module_allowed(module):
     return under(_ALLOWED_MODULES) and not under(_NOT_ALLOWED_MODULES)
 
 
+def _only_names_root(module):
+    for root in _ONLY_NAMES:
+        if module == root or module.startswith(root + "."):
+            return root
+    return None
+
+
+def _only_names(module):
+    """The names ``module`` (or a submodule of it) may give, if it is one
+    of ``_ONLY_NAMES``; else None."""
+    root = _only_names_root(module)
+    return None if root is None else _ONLY_NAMES[root]
+
+
+def _is_app_module(module):
+    # the app's own files: each one is checked when it is edited
+    return module == "shop" or module.startswith("shop.")
+
+
+def _find_spec(module):
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(module)
+    except Exception:  # a parent that fails to import, a bad name
+        return None
+
+
+@functools.lru_cache(maxsize=None)
+def _module_bindings(module):
+    """The top-level names of an installed module, read from its source (not
+    imported): ``{name: ("local",) | ("module", m) | ("from", m, attr)}``
+    and the modules it star-imports. ``None`` when there is no source."""
+    import ast
+
+    spec = _find_spec(module)
+    origin = getattr(spec, "origin", None) or ""
+    if not origin.endswith(".py"):
+        return None
+    try:
+        with open(origin, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+    except (OSError, SyntaxError, ValueError):
+        return None
+    package = module if origin.endswith("__init__.py") else module.rpartition(".")[0]
+    bindings, stars = {}, []
+
+    def absolute(node):
+        if not node.level:
+            return node.module or ""
+        base = package.split(".")
+        base = base[: len(base) - (node.level - 1)] if node.level > 1 else base
+        return ".".join(base + ([node.module] if node.module else []))
+
+    def visit(body):
+        for node in body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        bindings[alias.asname] = ("module", alias.name)
+                    else:
+                        top = alias.name.split(".")[0]
+                        bindings[top] = ("module", top)
+            elif isinstance(node, ast.ImportFrom):
+                source = absolute(node)
+                for alias in node.names:
+                    if alias.name == "*":
+                        stars.append(source)
+                    else:
+                        bindings[alias.asname or alias.name] = (
+                            "from",
+                            source,
+                            alias.name,
+                        )
+            elif isinstance(node, (ast.If, ast.Try)):
+                for block in (node.body, getattr(node, "orelse", [])):
+                    visit(block)
+                for handler in getattr(node, "handlers", []):
+                    visit(handler.body)
+                visit(getattr(node, "finalbody", []))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                bindings[node.name] = ("local",)
+            elif isinstance(node, ast.ClassDef):
+                bindings[node.name] = ("local",)
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+                # ``alias = name``: the alias is whatever the name is
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        bindings[target.id] = bindings.get(node.value.id, ("local",))
+            else:
+                # an assignment keeps an import binding it shadows
+                # (conservative: the import is what gets checked)
+                for target in ast.walk(node):
+                    if isinstance(target, ast.Name) and isinstance(
+                        target.ctx, ast.Store
+                    ):
+                        bindings.setdefault(target.id, ("local",))
+
+    visit(tree.body)
+    return bindings, tuple(stars)
+
+
+_NOT_FOUND = " (not found)"
+
+
+def _from_import_problem(module, name, depth=0):
+    """Why ``from module import name`` is refused, or None: the name must
+    be defined in an allowed module, or be an allowed module, followed
+    through the re-exports. ``from django.http.response import io`` (the
+    module ``io``) or ``... import async_to_sync`` (from ``asgiref``) is
+    refused although the module it names is allowed."""
+    what = f"{module}.{name}"
+    if depth > 8:
+        return f"import of {what} (cannot resolve)"
+    found = _module_bindings(module)
+    if found is None:
+        return f"import of {what} (cannot check: no source)"
+    bindings, stars = found
+    binding = bindings.get(name)
+    if binding is None:
+        # ``from x import *``: the first allowed module that has the name
+        for star in stars:
+            if _module_allowed(star):
+                problem = _from_import_problem(star, name, depth + 1)
+                if problem is None or not problem.endswith(_NOT_FOUND):
+                    return problem
+        sub = f"{module}.{name}"
+        if _find_spec(sub) is not None:
+            return None if _module_allowed(sub) else f"import of module {sub}"
+        return f"import of {what}{_NOT_FOUND}"
+    if binding[0] == "local":
+        return None
+    if binding[0] == "module":
+        if _module_allowed(binding[1]):
+            return None
+        return f"import of {what}: it is the module {binding[1]}"
+    source, attr = binding[1], binding[2]
+    if not _module_allowed(source):
+        return f"import of {what}: it comes from {source}"
+    return _from_import_problem(source, attr, depth + 1)
+
+
 def _plain_name(node):
     """A string literal that is an ordinary attribute name."""
     import ast
@@ -641,16 +923,45 @@ def _python_problems(text):
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if not _module_allowed(alias.name):
+                only = _only_names(alias.name)
+                if only is not None:
+                    problems.add(
+                        f"import of module {alias.name} (only "
+                        f"`from {_only_names_root(alias.name)} import "
+                        f"{', '.join(sorted(only))}`)"
+                    )
+                elif not _module_allowed(alias.name):
                     problems.add(f"import of {alias.name} (not an ORM fix)")
         elif isinstance(node, ast.ImportFrom) and not node.level:
             module = node.module or ""
+            only = _only_names(module)
             for alias in node.names:
-                if not (
-                    _module_allowed(module)
-                    or alias.name in _ALLOWED_FROM.get(module, ())
-                ):
+                if alias.name in _ALLOWED_FROM.get(module, ()):
+                    continue
+                if module in _STDLIB_FROM:
+                    names = _STDLIB_FROM[module]
+                    public = not alias.name.startswith("_") and alias.name != "*"
+                    if not public or (names is not None and alias.name not in names):
+                        problems.add(
+                            f"import of {module}.{alias.name} (not an ORM fix)"
+                        )
+                    continue
+                if only is not None:
+                    if alias.name not in only:
+                        problems.add(
+                            f"import of {module}.{alias.name} (from "
+                            f"{_only_names_root(module)} only "
+                            f"{', '.join(sorted(only))})"
+                        )
+                    continue
+                if not _module_allowed(module):
                     problems.add(f"import of {module}.{alias.name} (not an ORM fix)")
+                elif alias.name == "*":
+                    problems.add(f"import * from {module}")
+                elif not _is_app_module(module):
+                    problem = _from_import_problem(module, alias.name)
+                    if problem:
+                        problems.add(problem)
         if id(node) in allowed:
             continue
         if isinstance(node, ast.Name) and (
@@ -743,6 +1054,7 @@ class OpenAICompatibleModel:
         api_key=None,
         thinking="off",
         seed=DEFAULT_SEED,
+        temperature=TEMPERATURE,
     ):
         self.base_url = base_url.rstrip("/")
         self.url = self.base_url + "/chat/completions"
@@ -751,6 +1063,7 @@ class OpenAICompatibleModel:
         self.api_key = api_key
         self.thinking = thinking
         self.seed = seed
+        self.temperature = temperature
 
     def _headers(self):
         headers = {"Content-Type": "application/json"}
@@ -783,7 +1096,7 @@ class OpenAICompatibleModel:
             "messages": messages,
             "tools": TOOLS,
             "tool_choice": "auto",
-            "temperature": TEMPERATURE,
+            "temperature": self.temperature,
             "seed": self.seed,
         }
         if self.thinking == "off":
@@ -802,7 +1115,21 @@ class OpenAICompatibleModel:
             "usage": data.get("usage") or {},
             "timings": data.get("timings") or {},
             "elapsed_s": elapsed,
+            "seed_reported": _reported_seed(data),
         }
+
+
+def _reported_seed(data):
+    """The seed the server says it used, when it says so (a top-level
+    ``seed`` or llama.cpp's ``generation_settings.seed``); None otherwise:
+    an OpenAI-compatible chat response has no such field."""
+    for value in (
+        data.get("seed"),
+        (data.get("generation_settings") or {}).get("seed"),
+    ):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
 
 
 # ---- the loop ----------------------------------------------------------------------
@@ -823,8 +1150,8 @@ def _valid_call(call):
     return name, args
 
 
-def run_task(task, model, workdir, pytest_args):
-    box = Sandbox(workdir, task["id"], pytest_args)
+def run_task(task, model, workdir, pytest_args, copy_name=None):
+    box = Sandbox(workdir, copy_name or task["id"], pytest_args)
     before = box.view_metrics(task)
     messages = [
         {"role": "system", "content": SYSTEM},
@@ -836,9 +1163,12 @@ def run_task(task, model, workdir, pytest_args):
     ]
     calls, valid, names = 0, 0, []
     speed = {"prompt_tokens": 0, "completion_tokens": 0, "prompt_s": 0.0, "gen_s": 0.0}
+    seeds_reported = set()
     for _ in range(MAX_TURNS):
         reply = model.chat(messages)
         _add_speed(speed, reply)
+        if reply.get("seed_reported") is not None:
+            seeds_reported.add(reply["seed_reported"])
         message = reply["message"]
         messages.append(
             {
@@ -897,12 +1227,15 @@ def run_task(task, model, workdir, pytest_args):
     )
     return {
         "task": task["id"],
+        "level": task.get("level"),
         "kind": task["kind"],
         "tool_calls": calls,
         "tool_calls_valid": valid,
         "tools_used": names,
         "right_tools": right_tools,
         "fix_applied": fixed,
+        # the N+1 got smaller but is still there (a fix of one level of two)
+        "partial": _partial(before, after),
         "queries_before": before and before["queries"],
         "queries_after": after and after["queries"],
         "similar_before": before and before["similar_queries"],
@@ -914,7 +1247,15 @@ def run_task(task, model, workdir, pytest_args):
         "unmeasured_queries_after": unmeasured,
         "after_error": after_error,
         "speed": _speed_summary(speed),
+        # what the server said it used, if it said (see _reported_seed)
+        "seeds_reported": sorted(seeds_reported) or None,
     }
+
+
+def _partial(before, after):
+    return bool(
+        before and after and 0 < after["similar_queries"] < before["similar_queries"]
+    )
 
 
 def _unmeasured(after):
@@ -946,6 +1287,7 @@ def _failed_task(task, exc):
     """A task that could not run (the model server is down, ...)."""
     return {
         "task": task["id"],
+        "level": task.get("level"),
         "kind": task["kind"],
         "error": f"{type(exc).__name__}: {exc}",
         "tool_calls": 0,
@@ -953,6 +1295,7 @@ def _failed_task(task, exc):
         "tools_used": [],
         "right_tools": False,
         "fix_applied": False,
+        "partial": False,
         "queries_before": None,
         "queries_after": None,
         "similar_before": None,
@@ -964,6 +1307,7 @@ def _failed_task(task, exc):
         "unmeasured_queries_after": None,
         "after_error": None,
         "speed": None,
+        "seeds_reported": None,
     }
 
 
@@ -1008,8 +1352,24 @@ def main(argv=None):
         default="off",
         help="model thinking (default off: enable_thinking=false)",
     )
+    seeds = parser.add_mutually_exclusive_group()
+    seeds.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help=f"sent to the model server ({DEFAULT_SEED})",
+    )
+    seeds.add_argument(
+        "--seeds",
+        default=None,
+        help="comma-separated seeds: every task runs once per seed, recorded "
+        "per seed (use with --temperature > 0)",
+    )
     parser.add_argument(
-        "--seed", type=int, default=DEFAULT_SEED, help="sent to the model server"
+        "--temperature",
+        type=float,
+        default=TEMPERATURE,
+        help=f"sampling temperature sent to the model server (default {TEMPERATURE})",
     )
     parser.add_argument(
         "--workdir",
@@ -1017,13 +1377,40 @@ def main(argv=None):
         help="the run makes its own ddi-eval-* folder in it for the copies",
     )
     parser.add_argument("--out", default=None, help="write the results as JSON")
-    parser.add_argument("--tasks", default=",".join(t["id"] for t in TASKS))
+    parser.add_argument(
+        "--tasks",
+        default="all",
+        help="task ids and/or groups, comma-separated: "
+        + ", ".join(sorted(TASK_GROUPS))
+        + " ("
+        + ", ".join(t["id"] for t in TASKS)
+        + ")",
+    )
     parser.add_argument(
         "--pytest-arg", action="append", default=[], help="extra pytest argument"
     )
     args = parser.parse_args(argv)
 
-    tasks = [t for t in TASKS if t["id"] in args.tasks.split(",")]
+    wanted = set()
+    for name in filter(None, (n.strip() for n in args.tasks.split(","))):
+        if name in TASK_GROUPS:
+            wanted.update(TASK_GROUPS[name])
+        elif any(t["id"] == name for t in TASKS):
+            wanted.add(name)
+        else:
+            parser.error(f"unknown task or group: {name}")
+    tasks = [t for t in TASKS if t["id"] in wanted]
+    if not 0 <= args.temperature <= 2:
+        parser.error("--temperature must be between 0 and 2")
+    if args.seeds is not None:
+        try:
+            seed_list = [int(s) for s in args.seeds.split(",") if s.strip()]
+        except ValueError:
+            parser.error("--seeds takes integers separated by commas")
+        if not seed_list or len(set(seed_list)) != len(seed_list):
+            parser.error("--seeds needs distinct integers")
+    else:
+        seed_list = [DEFAULT_SEED if args.seed is None else args.seed]
     if args.live:
         host = urllib.parse.urlparse(args.base_url).hostname
         if host not in ("127.0.0.1", "localhost", "::1") and not args.allow_remote:
@@ -1035,7 +1422,7 @@ def main(argv=None):
     with open(os.path.join(workdir, MARKER), "w", encoding="utf-8") as f:
         f.write("made by examples/eval/harness.py\n")
 
-    def make_model(task):
+    def make_model(task, seed=seed_list[0]):
         if not args.live:
             return ScriptedModel(task)
         return OpenAICompatibleModel(
@@ -1043,8 +1430,11 @@ def main(argv=None):
             args.model,
             api_key=args.api_key,
             thinking=args.thinking,
-            seed=args.seed,
+            seed=seed,
+            temperature=args.temperature,
         )
+
+    several = len(seed_list) > 1
 
     summary = {
         "mode": "live" if args.live else "dry-run",
@@ -1056,8 +1446,16 @@ def main(argv=None):
         "base_url": args.base_url if args.live else None,
         "server": make_model(None).server_info() if args.live else None,
         "thinking": args.thinking if args.live else None,
-        "temperature": TEMPERATURE if args.live else None,
-        "seed": args.seed if args.live else None,
+        "temperature": args.temperature if args.live else None,
+        # one seed: as before; several: "seeds", each task result has its
+        # "seed" and "by_seed" has the totals of each
+        "seed": seed_list[0] if args.live and not several else None,
+        "seeds": seed_list if args.live else None,
+        **(
+            {"seeds_note": SEEDS_AT_ZERO_NOTE}
+            if args.live and several and args.temperature == 0
+            else {}
+        ),
         "max_turns": MAX_TURNS,
         "valid_call_rule": VALID_CALL_RULE,
         "integrity_checks": INTEGRITY_NOTE,
@@ -1067,18 +1465,30 @@ def main(argv=None):
         "workdir": workdir,
         "tasks": [],
         "totals": None,
+        **({"by_seed": {}} if several else {}),
     }
     prefix = f"[{DRY_RUN_NOTE}] " if not args.live else ""
+    if several and args.temperature == 0 and args.live:
+        print(f"note: {SEEDS_AT_ZERO_NOTE}")
     results = summary["tasks"]
-    for task in tasks:
-        try:
-            result = run_task(task, make_model(task), workdir, args.pytest_arg)
-        except Exception as exc:  # recorded, and the other tasks still run
-            result = _failed_task(task, exc)
-        results.append(result)
-        summary["totals"] = _totals(results)
-        _write(args.out, summary)  # after each task: a failure keeps the rest
-        print(prefix + _line(result))
+    for seed in seed_list:
+        of_seed = []
+        for task in tasks:
+            copy = f"{task['id']}-seed{seed}" if several else task["id"]
+            try:
+                result = run_task(
+                    task, make_model(task, seed), workdir, args.pytest_arg, copy
+                )
+            except Exception as exc:  # recorded, and the other tasks still run
+                result = _failed_task(task, exc)
+            result["seed"] = seed if args.live else None
+            results.append(result)
+            of_seed.append(result)
+            summary["totals"] = _totals(results)
+            if several:
+                summary["by_seed"][str(seed)] = _totals(of_seed)
+            _write(args.out, summary)  # after each task: a failure keeps the rest
+            print(prefix + (f"seed {seed} " if several else "") + _line(result))
     t = summary["totals"] or _totals(results)
     print(
         f"{prefix}total: {t['fixed']}/{t['tasks']} fixed, {t['tests_green']} green, "
@@ -1115,6 +1525,7 @@ def _totals(results):
     return {
         "tasks": len(results),
         "fixed": sum(r["fix_applied"] for r in results),
+        "partial": sum(r["partial"] for r in results),
         "tests_green": sum(r["tests_green"] for r in results),
         "right_tools": sum(r["right_tools"] for r in results),
         "tampered": sum(r["tampered"] for r in results),

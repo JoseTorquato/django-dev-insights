@@ -123,6 +123,54 @@ def test_measure_a_test_that_fails_before_calling_a_view(project):
     assert "Mark it with" not in str(exc.value)
 
 
+def test_measure_a_view_that_raises(project):
+    # the view was called and raised: not "failed before calling a view"
+    with open(os.path.join(project.root, "test_raises.py"), "w") as f:
+        f.write(
+            "import pytest\n"
+            "from django.test import Client\n"
+            "from shop import views\n\n\n"
+            "class Broken:\n"
+            "    class objects:\n"
+            "        @staticmethod\n"
+            "        def select_related(*args):\n"
+            "            raise RuntimeError('view went wrong')\n\n\n"
+            "@pytest.mark.dev_insights\n"
+            "def test_raises(monkeypatch):\n"
+            "    monkeypatch.setattr(views, 'Book', Broken)\n"
+            "    Client().get('/books/')\n"
+        )
+    try:
+        result = project.measure("test_raises.py::test_raises")
+    except ToolError as exc:
+        # Django 4.2 here: its debug page for the exception fails too (no
+        # SECRET_KEY), and the request is not measured
+        assert str(exc).startswith("The view raised an exception"), str(exc)
+        assert "failed before calling a view" not in str(exc)
+    else:
+        # newer Django: the request is measured, the test failed
+        assert result["pytest_exit_code"] == 1
+        assert result["requests"][0]["test_outcome"] == "failed"
+        assert "view went wrong" in result["pytest_output_tail"]
+
+
+@pytest.mark.parametrize(
+    "tail, raised",
+    [
+        ('  File ".../django/core/handlers/base.py", line 197, in _get_response', 1),
+        ("..\\venv\\lib\\site-packages\\django\\views\\debug.py:417: in get_tr", 1),
+        ("ERROR    django.request:log.py:241 Internal Server Error: /books/", 1),
+        ("test_broken.py:6: RuntimeError: setup went wrong", 0),
+    ],
+)
+def test_no_measurement_message_tells_a_raising_view_apart(tail, raised):
+    from dev_insights.mcp_server import _no_measurement_message
+
+    message = _no_measurement_message("t.py::t", 1, tail)
+    assert message.startswith("The view raised an exception") == bool(raised)
+    assert ("failed before calling a view" in message) == (not raised)
+
+
 def test_measure_without_pytest_django_says_so_first(project):
     # the project runs with -p no:django: pytest-django's `client` is missing
     with open(os.path.join(project.root, "test_client.py"), "w") as f:

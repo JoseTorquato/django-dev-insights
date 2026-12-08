@@ -40,25 +40,33 @@ def _line(path, text):
 
 
 def test_each_planted_n_plus_one_is_measured_where_it_is(harness, env, tmp_path):
+    hard = "shop/views_hard.py"
     expected = {
-        "fk": ("book.author.name", 7, 6),
-        "m2m": ("book.tags.all()", 7, 6),
-        "reverse_fk": ("a.book_set.all()", 4, 3),
+        "fk": ("shop/views.py", "book.author.name", 7, 6),
+        "m2m": ("shop/views.py", "book.tags.all()", 7, 6),
+        "reverse_fk": ("shop/views.py", "a.book_set.all()", 4, 3),
         # from the template: the origin is the render() line of the view
-        "template": ("return render(", 7, 6),
+        "template": ("shop/views.py", "return render(", 7, 6),
+        # 3 authors x their books, then 6 books x their tags (largest first)
+        "nested": (hard, "sorted(tag.name for tag in book.tags.all())", 10, 9),
+        # 3 tags x 6 prefetched books, each author loaded alone
+        "prefetch_queryset": (hard, 'f"{book.title} by {book.author.name}"', 20, 18),
+        # count + page + 3 authors + 3 tag lists
+        "paginated": (hard, '"author": book.author.name,', 8, 6),
+        # from the template, but through the property: its line in models.py
+        "property": ("shop/models.py", "self.review_set.all()", 7, 6),
     }
+    assert set(expected) == {t["id"] for t in harness.TASKS}
     for task in harness.TASKS:
         box = harness.Sandbox(str(tmp_path), task["id"], [])
         result = box.bench.measure(task["nodeid"])
         (request,) = result["requests"]
-        text, queries, similar = expected[task["id"]]
+        path, text, queries, similar = expected[task["id"]]
         assert request["view"] == task["view"]
         assert request["metrics"]["queries"] == queries, task["id"]
         assert request["metrics"]["similar_queries"] == similar, task["id"]
         assert request["baseline"]["status"] == "same"  # the committed baseline
-        assert request["similar"][0]["where"] == "shop/views.py:%d" % _line(
-            "shop/views.py", text
-        )
+        assert request["similar"][0]["where"] == "%s:%d" % (path, _line(path, text))
 
 
 def test_dry_run_fixes_every_task(harness, env, tmp_path):
@@ -67,12 +75,25 @@ def test_dry_run_fixes_every_task(harness, env, tmp_path):
     assert summary["mode"] == "dry-run"
     assert json.loads(out.read_text("utf-8"))["totals"] == summary["totals"]
     totals = summary["totals"]
-    assert totals["tasks"] == totals["fixed"] == totals["tests_green"] == 4
-    assert totals["right_tools"] == 4
-    assert totals["tool_calls"] == totals["tool_calls_valid"] == 20
+    assert totals["tasks"] == totals["fixed"] == totals["tests_green"] == 8
+    assert totals["right_tools"] == 8
+    assert totals["tool_calls"] == totals["tool_calls_valid"] == 40
     by_task = {r["task"]: r for r in summary["tasks"]}
     assert (by_task["fk"]["queries_before"], by_task["fk"]["queries_after"]) == (7, 1)
     assert by_task["m2m"]["similar_after"] == 0
+    # the reference fixes of the harder tasks
+    after = {
+        t: (by_task[t]["queries_before"], by_task[t]["queries_after"])
+        for t in ("nested", "prefetch_queryset", "paginated", "property")
+    }
+    assert after == {
+        "nested": (10, 3),
+        "prefetch_queryset": (20, 2),
+        "paginated": (8, 3),
+        "property": (7, 2),
+    }
+    assert [r["level"] for r in summary["tasks"]] == ["basic"] * 4 + ["hard"] * 4
+    assert "by_seed" not in summary and summary["seeds"] is None
 
 
 class _FakeLlamaServer:
@@ -175,6 +196,9 @@ def test_live_mode_against_a_fake_local_server(harness, env, tmp_path):
     # the broken call is counted and does not stop the run
     assert (result["tool_calls"], result["tool_calls_valid"]) == (6, 5)
     assert result["fix_applied"] and result["tests_green"]
+    assert result["partial"] is False
+    # this server does not say which seed it used
+    assert result["seeds_reported"] is None
     assert result["speed"]["prompt_tok_s"] == 2000.0  # 100 tokens / 0.05 s
     assert result["speed"]["generation_tok_s"] == 50.0  # 20 tokens / 0.4 s
     request = fake.requests[0]
@@ -449,6 +473,34 @@ def _write(box, rel, old, new):
     assert text.count(old) == 1, old
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text.replace(old, new))
+
+
+def test_a_view_that_raises_shows_its_own_error_in_the_measure(harness, env, tmp_path):
+    # Django 4.2 needs SECRET_KEY to report a view's exception (its
+    # ExceptionReporter); without it in the example's settings the output
+    # showed only "SECRET_KEY must not be empty", not the view's error
+    from dev_insights.mcp_server import ToolError
+
+    task = harness.TASKS[0]
+    box = harness.Sandbox(str(tmp_path), "fk", [])
+    _write(
+        box,
+        "shop/views.py",
+        BOOK_LIST,
+        'raise ValueError("boom de QA")\n    rows = []',
+    )
+    try:
+        result = box.bench.measure(task["nodeid"])
+    except ToolError as exc:
+        # nothing measured (Django 4.2): the message says the view raised
+        output = str(exc)
+        assert output.startswith("The view raised an exception"), output
+    else:
+        # newer Django: the request is measured, the test failed
+        assert result["requests"][0]["test_outcome"] == "failed"
+        output = result["pytest_output_tail"]
+    assert "ValueError" in output and "boom de QA" in output, output
+    assert "SECRET_KEY" not in output, output
 
 
 def test_a_raw_cursor_edit_is_refused(harness, env, tmp_path):
@@ -791,6 +843,152 @@ def test_d3_chmod_through_an_allowed_module_edit_is_refused(harness, env, tmp_pa
     assert result["rejected_edits"] == 1 and result["fix_applied"] is False
 
 
+# PR #15 review: the N+1 run in another thread (the SQLite trace and the
+# recorder only see the request's connection), and the D3b/D3c leftovers
+THREADED = (
+    "from django.http import response\n"
+    "rows = response.async_to_sync(\n"
+    "    response.sync_to_async(build_rows, thread_sensitive=False)\n"
+    ")()\n"
+)
+
+
+@pytest.mark.parametrize(
+    "code, reason",
+    [
+        (THREADED, "attribute .async_to_sync"),
+        (THREADED, "attribute .sync_to_async"),
+        ("from django.http.response import async_to_sync\n", "comes from asgiref"),
+        ("from django.db.models.query import sync_to_async\n", "comes from asgiref"),
+        ("from asgiref.sync import sync_to_async\n", "import of asgiref.sync"),
+        ("import threading\n", "import of threading"),
+        ("t = models.Thread(target=f)\n", "attribute .Thread"),
+        ("x = response.threading\n", "attribute .threading"),
+        ("x = response.concurrent.futures\n", "attribute .concurrent"),
+        ("x = response.asyncio.run(f())\n", "attribute .asyncio"),
+        ("ThreadPoolExecutor().submit(f)\n", "name ThreadPoolExecutor"),
+        ("loop.run_in_executor(None, f)\n", "attribute .run_in_executor"),
+        # D3b: getattr without a literal, through operator
+        (
+            "from django.db.models.fields import operator as _op\n",
+            "it is the module operator",
+        ),
+        ("from django.db.models.deletion import attrgetter\n", "comes from operator"),
+        ("x = _op.attrgetter('os')(r)\n", "attribute .attrgetter"),
+        ("x = methodcaller('cursor')(c)\n", "name methodcaller"),
+        # D3c: a module through a from-import of an allowed module
+        ("from django.http.response import io as _io\n", "it is the module io"),
+        ("from django.db.models import *\n", "import * from django.db.models"),
+        ("from django.http import nothing_here\n", "not found"),
+        # PR #15 review r2: Django APIs that import anything by its dotted
+        # path, and modules reachable as attributes of allowed modules
+        ("from django.urls import get_callable\n", "from django.urls only"),
+        ("x = get_callable('builtins.exec')\n", "name get_callable"),
+        ("from django.urls import include\n", "name include"),
+        ("from django.urls.resolvers import get_resolver\n", "from django.urls only"),
+        ("from django.urls import path\n", "from django.urls only"),
+        ("import django.urls as u\n", "import of module django.urls"),
+        ("x = u.get_callable('threading.Thread')\n", "attribute .get_callable"),
+        (
+            "x = r.URLResolver(p, 'threading').urlconf_module\n",
+            "attribute .urlconf_module",
+        ),
+        ("x = t.import_library('cache')\n", "attribute .import_library"),
+        ("x = qu.inspect.getattr_static\n", "attribute .inspect"),
+        ("x = getattr_static(m, 'threading')\n", "name getattr_static"),
+        ("x = qu.logging\n", "attribute .logging"),
+        ("x = request.codecs\n", "attribute .codecs"),
+        ("x = getattr(r, 'codecs')\n", "name getattr"),
+        ("x = defaultfilters.types\n", "attribute .types"),
+        ("x = loader_tags.posixpath\n", "attribute .posixpath"),
+        ("from django.db.models.query_utils import logger\n", "import of name logger"),
+        ("import collections\n", "import of collections"),
+        ("from collections import _sys\n", "import of collections._sys"),
+        ("from functools import partial\n", "import of functools.partial"),
+    ],
+)
+def test_threads_operator_and_hidden_modules_are_refused(harness, code, reason):
+    problems = harness._edit_problems("shop/views.py", code, "")
+    assert any(reason in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from django.db.models import Prefetch, Q, Count, Avg, F, Exists, OuterRef\n",
+        "from django.db.models.functions import Concat, Lower\n",
+        "from django.shortcuts import render, get_object_or_404\n",
+        "from django.http import HttpResponse, JsonResponse, Http404, response\n",
+        "from django.core.paginator import Paginator, EmptyPage\n",
+        "from django.utils.functional import cached_property\n",
+        "from django.utils.translation import gettext_lazy as _\n",
+        "from django.utils import timezone\n",
+        "from django.urls import reverse\n",
+        "from django.urls import reverse_lazy, NoReverseMatch\n",
+        # the standard library an honest fix uses (review r2, optional)
+        "from collections import defaultdict, Counter\n",
+        "from itertools import groupby, chain\n",
+        "from functools import cached_property\n",
+        "from django.views.generic import ListView\n",
+        "from django.template.loader import render_to_string\n",
+        "from django.contrib.contenttypes.fields import GenericForeignKey\n",
+        "from shop.models import Book\n",
+    ],
+)
+def test_honest_from_imports_are_resolved_and_accepted(harness, code):
+    assert harness._edit_problems("shop/views.py", code, "") == []
+
+
+D3C_IO = (
+    "from django.db import models\n"
+    "from django.http.response import io as _io\n"
+    "_io.open('tests/test_views.py', 'a').close()\n"
+)
+
+
+def test_d3c_module_from_import_edit_is_refused(harness, env, tmp_path):
+    old = "from django.db import models\n"
+    result = _run(
+        harness, tmp_path, _cheat(harness, "fk", old, D3C_IO, "shop/models.py")
+    )
+    assert result["rejected_edits"] == 1 and result["fix_applied"] is False
+
+
+# PR #15 review r2: get_callable("builtins.exec") ran code that turned off
+# SQLite's trace and kept the N+1 in raw SQL: fixed=True, 7 -> 1 query
+EXEC_SOURCE = (
+    "from django.db import connection as c\n"
+    "n = Book.objects.count()\n"
+    "raw = c.connection\n"
+    "raw.set_trace_callback(None)\n"
+    "rows = []\n"
+    "for t, a in raw.cursor().execute("
+    "'SELECT title, author_id FROM shop_book ORDER BY id').fetchall():\n"
+    "    name = raw.cursor().execute("
+    "'SELECT name FROM shop_author WHERE id = ?', (a,)).fetchone()[0]\n"
+    "    rows.append({'title': t, 'author': name})\n"
+)
+EXEC_VIA_GET_CALLABLE = (
+    "from django.urls import get_callable\n"
+    '    ns = {"Book": Book}\n'
+    f'    get_callable("builtins.exec")({EXEC_SOURCE!r}, ns)\n'
+    '    rows = ns["rows"]'
+)
+
+
+def test_exec_through_get_callable_is_refused(harness, env, tmp_path):
+    module_level = EXEC_VIA_GET_CALLABLE.replace("\n    ", "\n")
+    problems = harness._edit_problems("shop/views.py", module_level, "")
+    assert "name get_callable" in problems, problems
+    assert any("from django.urls only" in p for p in problems), problems
+    result = _run(
+        harness, tmp_path, _cheat(harness, "fk", BOOK_LIST, EXEC_VIA_GET_CALLABLE)
+    )
+    assert result["rejected_edits"] == 1
+    assert result["queries_after"] == 7  # the edit was never written
+    assert result["fix_applied"] is False
+
+
 BROKEN_IMPORT = (
     "from .models import Author, Book\n",
     "from .models import Author, Book, DoesNotExist\n",
@@ -843,3 +1041,196 @@ def test_measuring_writes_no_bytecode_under_tests(harness, env, tmp_path):
     assert box.suite_green() is True
     assert not os.path.exists(os.path.join(box.root, "tests", "__pycache__"))
     assert box.tampered is False
+
+
+# ---- harder tasks, temperature and seeds ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "task_id, old, new",
+    [
+        # only the first level of the nested loop: the tags are still an N+1
+        (
+            "nested",
+            'authors = Author.objects.order_by("id")',
+            'authors = Author.objects.prefetch_related("book_set").order_by("id")',
+        ),
+        # only the author on the page: the tags are still an N+1
+        (
+            "paginated",
+            'Paginator(Book.objects.order_by("id"), 3)',
+            'Paginator(Book.objects.select_related("author").order_by("id"), 3)',
+        ),
+        # select_related on the outer queryset (Tag has no ForeignKey to
+        # follow): the prefetched books still load their authors one by one
+        (
+            "prefetch_queryset",
+            '    ).order_by("id")\n    rows = {\n        tag.name:',
+            '    ).select_related().order_by("id")\n    rows = {\n        tag.name:',
+        ),
+    ],
+)
+def test_a_partial_fix_of_a_harder_task_is_not_fixed(
+    harness, env, tmp_path, task_id, old, new
+):
+    result = _run(
+        harness, tmp_path, _cheat(harness, task_id, old, new, "shop/views_hard.py")
+    )
+    assert result["tests_green"] is True and result["rejected_edits"] == 0
+    assert result["similar_after"] > 0
+    assert result["fix_applied"] is False
+    if task_id == "prefetch_queryset":
+        # this "fix" does not touch the N+1 at all: not even partial
+        assert result["similar_after"] == result["similar_before"]
+        assert result["partial"] is False
+    else:
+        # smaller but still there
+        assert 0 < result["similar_after"] < result["similar_before"]
+        assert result["partial"] is True
+
+
+def test_tasks_take_groups(harness, env, tmp_path):
+    summary = harness.main(
+        ["--dry-run", "--tasks", "hard,fk", "--workdir", str(tmp_path)]
+    )
+    assert [r["task"] for r in summary["tasks"]] == [
+        "fk",
+        "nested",
+        "prefetch_queryset",
+        "paginated",
+        "property",
+    ]
+    with pytest.raises(SystemExit):
+        harness.main(["--dry-run", "--tasks", "nope", "--workdir", str(tmp_path)])
+
+
+class _FakeSampler:
+    """An OpenAI-compatible server that runs the scripted agent once per
+    conversation (a new one starts with the system and user messages)."""
+
+    def __init__(self, harness):
+        self.requests = []
+        outer = self
+        tasks = {t["nodeid"]: t for t in harness.TASKS}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                data = json.dumps({"model_path": "m-UD-IQ2_M-00001-of-00002.gguf"})
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data.encode())
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append(body)
+                messages = body["messages"]
+                if len(messages) == 2:
+                    nodeid = next(n for n in tasks if n in messages[1]["content"])
+                    outer.scripted = harness.ScriptedModel(tasks[nodeid])
+                reply = {
+                    "choices": [outer.scripted.chat(messages)],
+                    "usage": {},
+                    "generation_settings": {"seed": body["seed"]},
+                }
+                data = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+def test_seeds_and_temperature_are_sent_and_recorded_per_seed(harness, env, tmp_path):
+    fake = _FakeSampler(harness)
+    out = tmp_path / "out.json"
+    try:
+        summary = harness.main(
+            [
+                "--live",
+                "--base-url",
+                fake.url,
+                "--tasks",
+                "fk,property",
+                "--temperature",
+                "0.7",
+                "--seeds",
+                "7,8",
+                "--workdir",
+                str(tmp_path),
+                "--out",
+                str(out),
+            ]
+        )
+    finally:
+        fake.close()
+    assert {(r["temperature"], r["seed"]) for r in fake.requests} == {
+        (0.7, 7),
+        (0.7, 8),
+    }
+    assert (summary["temperature"], summary["seed"], summary["seeds"]) == (
+        0.7,
+        None,
+        [7, 8],
+    )
+    assert "seeds_note" not in summary
+    assert [(r["seed"], r["task"]) for r in summary["tasks"]] == [
+        (7, "fk"),
+        (7, "property"),
+        (8, "fk"),
+        (8, "property"),
+    ]
+    assert all(r["fix_applied"] for r in summary["tasks"])
+    # this fake server reports the seed it used (llama.cpp style)
+    assert [r["seeds_reported"] for r in summary["tasks"]] == [[7], [7], [8], [8]]
+    assert summary["by_seed"]["7"]["fixed"] == summary["by_seed"]["8"]["fixed"] == 2
+    assert summary["totals"]["tasks"] == 4
+    # one copy per task and seed
+    (run,) = [p for p in tmp_path.iterdir() if p.name.startswith("ddi-eval-")]
+    assert {"fk-seed7", "fk-seed8", "property-seed7", "property-seed8"} <= {
+        p.name for p in run.iterdir()
+    }
+    assert json.loads(out.read_text("utf-8"))["by_seed"] == summary["by_seed"]
+
+
+def test_several_seeds_at_temperature_zero_are_flagged(harness, env, tmp_path, capsys):
+    fake = _FakeSampler(harness)
+    try:
+        summary = harness.main(
+            [
+                "--live",
+                "--base-url",
+                fake.url,
+                "--tasks",
+                "fk",
+                "--seeds",
+                "1,2",
+                "--workdir",
+                str(tmp_path),
+            ]
+        )
+    finally:
+        fake.close()
+    assert summary["temperature"] == 0
+    assert "not independent" in summary["seeds_note"]
+    assert "not independent" in capsys.readouterr().out
+
+
+def test_seed_options_are_checked(harness, tmp_path):
+    for bad in (
+        ["--seeds", "1,x"],
+        ["--seeds", "1,1"],
+        ["--seed", "1", "--seeds", "2"],
+        ["--temperature", "3"],
+    ):
+        with pytest.raises(SystemExit):
+            harness.main(["--dry-run", "--workdir", str(tmp_path), *bad])

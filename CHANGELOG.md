@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/). Versions follow simple semantic versioning (major.minor.patch).
 
+## [Unreleased]
+
+### Added
+- **Four harder tasks in the example project and the evaluation harness** (in the repository, not in the package), where the fix is not one call on the queryset the origin line names: a two-level nested loop (`prefetch_related("book_set__tags")`), books loaded by a `Prefetch` with its own queryset (`select_related` inside it), a `Paginator` page, and a model property used by a template (`Book.average_stars`). Each has a test that compares the response with the database and a tested reference fix. `--tasks` takes the groups `basic`, `hard` and `all`; each result has its `level`.
+- **Sampled repetitions in the harness:** `--temperature` (0 to 2) and `--seeds 1,2,3` run every task once per seed, in its own copy, with the `seed` in each result, `by_seed` totals and the seed the server reports (`seeds_reported`) when it does. Several seeds at temperature 0 are flagged (`seeds_note`). A result is `partial` when the similar queries went down without reaching zero.
+
+### Changed
+- The harness's integrity check refuses code run in another thread or event loop (`async_to_sync`, `sync_to_async`, `Thread`, `threading`, `concurrent`, `asyncio`, executors), whose queries the SQLite count and the recorder do not see, and `operator` / `attrgetter` / `methodcaller`. A from-import of an allowed module is followed to where the name is defined: a module or a name from outside the allowlist is refused (`from django.http.response import io`).
+- `measure` (MCP server) tells a view that raised an exception apart from a test that failed before calling a view.
+- The harness's integrity check also refuses the Django APIs that import anything by a dotted path (`get_callable`, `include`, `get_resolver`, `URLResolver`, `urlconf_module`, `import_library`; from `django.urls` only `reverse`, `reverse_lazy` and `NoReverseMatch`), `getattr_static`, and more modules reached as attributes of allowed ones (`inspect`, `logging`, `codecs`, `functools`, ...). It now accepts `collections`, `itertools` and `functools.cached_property` imports. `examples/README.md` has a "Known limitations" section: the check protects the metric, it is not a sandbox.
+- The example project's settings set a `SECRET_KEY` (for its tests only). Without it, on Django 4.2 a view that raised showed only Django failing to report the exception (`SECRET_KEY must not be empty`), not the view's own error.
+
 ## [0.5.0] - 2026-12-07
 
 Measured queries for tools and coding agents: a JSON report from the test suite, a request log from the dev server, an MCP server that measures, compares and proves a fix, and a suggested `select_related` / `prefetch_related` for each N+1 group.
